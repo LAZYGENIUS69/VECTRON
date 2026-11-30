@@ -4,6 +4,44 @@ import { detectProcessesLocally, getLocalFileContent, parseZipLocally } from './
 const BASE = '/api';
 const HEALTH_ENDPOINT = '/health';
 
+// Session id for the server-side graph created by POST /api/clone (or
+// /api/upload). The server is session-scoped: every upload/clone creates
+// its own session, and /api/file + the AI routes resolve the graph from
+// this id. Kept in sessionStorage (not localStorage) so it dies with the
+// tab, matching the server's 30-min idle / 60-min absolute TTL.
+const SESSION_STORAGE_KEY = 'vectron_session_id';
+
+export function getSessionId(): string | null {
+    try {
+        return sessionStorage.getItem(SESSION_STORAGE_KEY);
+    } catch {
+        return null;
+    }
+}
+
+export function setSessionId(sessionId: string | null): void {
+    try {
+        if (sessionId) {
+            sessionStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+        } else {
+            sessionStorage.removeItem(SESSION_STORAGE_KEY);
+        }
+    } catch {
+        // sessionStorage unavailable (private mode, etc.) — server calls
+        // still work for the local-parse path, which sends graphData.
+    }
+}
+
+/** Headers carrying the current Vectron session, when one exists. */
+function sessionHeaders(): Record<string, string> {
+    const sessionId = getSessionId();
+    return sessionId ? { 'X-Vectron-Session': sessionId } : {};
+}
+
+function withSessionHeaders(headers: Record<string, string>): Record<string, string> {
+    return { ...headers, ...sessionHeaders() };
+}
+
 async function isLocalBackendReachable(): Promise<boolean> {
     try {
         const res = await fetch(HEALTH_ENDPOINT, { method: 'GET' });
@@ -85,7 +123,7 @@ function graphPayloadIsLarge(graphData: GraphData): boolean {
 export async function cloneGithubRepo(githubUrl: string): Promise<GraphData> {
     const res = await fetchFromApi(`${BASE}/clone`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ githubUrl }),
     });
 
@@ -93,7 +131,11 @@ export async function cloneGithubRepo(githubUrl: string): Promise<GraphData> {
         throw await buildApiError(res);
     }
 
-    return res.json() as Promise<GraphData>;
+    const body = (await res.json()) as GraphData & { sessionId?: string };
+    if (typeof body.sessionId === 'string' && body.sessionId) {
+        setSessionId(body.sessionId);
+    }
+    return body;
 }
 
 /** Fetch source code of a specific file from the server cache. */
@@ -103,7 +145,11 @@ export async function fetchFile(filePath: string): Promise<string> {
         return localContent;
     }
 
-    const res = await fetchFromApi(`${BASE}/file?path=${encodeURIComponent(filePath)}`);
+    const sessionId = getSessionId();
+    const fileUrl = sessionId
+        ? `${BASE}/file?path=${encodeURIComponent(filePath)}&sessionId=${encodeURIComponent(sessionId)}`
+        : `${BASE}/file?path=${encodeURIComponent(filePath)}`;
+    const res = await fetchFromApi(fileUrl, { headers: sessionHeaders() });
     if (!res.ok) {
         throw await buildApiError(res);
     }
@@ -118,7 +164,7 @@ export async function detectProcesses(graphData: GraphData, focusNode?: string |
 
     const res = await fetchFromApi(`${BASE}/processes`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ graphData, focusNode: focusNode || undefined }),
     });
 
@@ -142,7 +188,7 @@ export async function queryCodebase(
 ): Promise<{ explanation: string; relevantNodes: string[]; provider: string }> {
     const res = await fetchFromApi(`${BASE}/query`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ graphData, question, llmConfig }),
     });
 
@@ -171,7 +217,7 @@ export async function fetchNodeSummary(
 ): Promise<string> {
     const res = await fetchFromApi(`${BASE}/node-summary`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ graphData, nodeId, label, type }),
     });
 
@@ -189,7 +235,7 @@ export async function fetchNodeSummary(
 export async function generateReport(graphData: GraphData): Promise<string> {
     const res = await fetchFromApi(`${BASE}/report`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ graphData }),
     });
 
@@ -204,7 +250,7 @@ export async function generateReport(graphData: GraphData): Promise<string> {
 export async function generateAgentAnalysis(graphData: GraphData): Promise<AgentAnalysisResponse> {
     const res = await fetchFromApi(`${BASE}/agent-analysis`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ graphData }),
     });
 

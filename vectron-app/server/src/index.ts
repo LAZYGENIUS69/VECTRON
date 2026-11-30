@@ -8,13 +8,20 @@ import path from "path";
 import cors from "cors";
 import multer from "multer";
 import AdmZip from "adm-zip";
+import rateLimit from "express-rate-limit";
 import Cerebras from "@cerebras/cerebras_cloud_sdk";
 import Groq from "groq-sdk";
 import fetch from "node-fetch";
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
 import { buildGraph, GraphData } from "./graph-builder";
-import { getGraph, setGraph } from "./graph-store";
+import {
+  createSession,
+  GraphTooLargeError,
+  lookupSession,
+  startSessionSweeper,
+  touchSession,
+} from "./graph-store";
 import { startMCPServer } from "./mcp-server";
 
 const app = express();
@@ -23,9 +30,8 @@ const PORT = process.env.PORT || 3001;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_FILES = 2500;
 const MAX_TOTAL_SOURCE_BYTES = 25 * 1024 * 1024;
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const GITHUB_DOWNLOAD_TIMEOUT_MS = 30_000;
-const fileCache = new Map<string, string>();
 
 interface ProcessDefinition {
   name: string;
@@ -715,9 +721,111 @@ function computeReportStats(graphData: GraphData): ReportStats {
   };
 }
 
-function resolveGraphData(fallbackGraph?: GraphData | null): GraphData | null {
-  return getGraph() || fallbackGraph || null;
+// ---------------------------------------------------------------------------
+// Session resolution
+// ---------------------------------------------------------------------------
+
+/** Session id supplied by the client: header first, then body, then query. */
+function getSessionIdFromRequest(req: express.Request): string | undefined {
+  const header = req.header("x-vectron-session");
+  if (typeof header === "string" && header.trim()) return header.trim();
+
+  const body = req.body as { sessionId?: unknown } | undefined;
+  if (body && typeof body.sessionId === "string" && body.sessionId.trim()) {
+    return body.sessionId.trim();
+  }
+
+  const query = req.query.sessionId;
+  if (typeof query === "string" && query.trim()) return query.trim();
+
+  return undefined;
 }
+
+type ResolvedGraph =
+  | { graph: GraphData; sessionId?: string }
+  | { error: "expired" | "missing" | "none" };
+
+/**
+ * Resolve the graph for a request.
+ *
+ * 1. A session id wins: it must resolve to that session's graph, and an
+ *    expired session is a 410, an unknown id a 404. It must never fall
+ *    back to another user's graph (or to the old global graph).
+ * 2. Otherwise a client-supplied graphData body is accepted, for the
+ *    local-parse path where the browser holds the graph.
+ * 3. Otherwise there is no graph at all.
+ */
+function resolveGraphData(req: express.Request, fallbackGraph?: GraphData | null): ResolvedGraph {
+  const sessionId = getSessionIdFromRequest(req);
+  if (sessionId) {
+    const lookup = lookupSession(sessionId);
+    if (lookup.status === "active") {
+      touchSession(sessionId);
+      return { graph: lookup.session.graph, sessionId };
+    }
+    return { error: lookup.status };
+  }
+
+  if (fallbackGraph && Array.isArray(fallbackGraph.nodes)) {
+    return { graph: fallbackGraph };
+  }
+
+  return { error: "none" };
+}
+
+function sendGraphResolutionError(
+  res: express.Response,
+  error: "expired" | "missing" | "none",
+): void {
+  if (error === "expired") {
+    res.status(410).json({ error: "Session expired. Upload or clone the repository again." });
+    return;
+  }
+  if (error === "missing") {
+    res.status(404).json({ error: "Session not found. Upload or clone the repository again." });
+    return;
+  }
+  res.status(400).json({ error: "No graph loaded" });
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting
+// ---------------------------------------------------------------------------
+// `validate: false` disables express-rate-limit's trust-proxy validation:
+// this server runs behind Vercel/Railway and locally, where req.ip is the
+// only client identifier available, and the validation would otherwise
+// throw on the custom keyGenerator below.
+
+const uploadCloneLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000, // 10 minutes
+  limit: 5,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  validate: false,
+  message: { error: "Too many upload/clone requests. Try again in 10 minutes." },
+});
+
+const llmLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  limit: 30,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  validate: false,
+  keyGenerator: (req) =>
+    `${req.ip ?? "unknown"}:${getSessionIdFromRequest(req) ?? "no-session"}`,
+  message: { error: "Too many AI requests. Try again in a minute." },
+});
+
+const fileLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  limit: 60,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  validate: false,
+  keyGenerator: (req) =>
+    `${req.ip ?? "unknown"}:${getSessionIdFromRequest(req) ?? "no-session"}`,
+  message: { error: "Too many file requests. Try again in a minute." },
+});
 
 const railwayPublicDomain = process.env.RAILWAY_PUBLIC_DOMAIN;
 const defaultCorsOrigins = [
@@ -746,8 +854,17 @@ app.use(
     },
   }),
 );
-app.use(express.json({ limit: "500mb" }));
-app.use(express.urlencoded({ limit: "500mb", extended: true }));
+app.use(express.json({ limit: "10mb" }));
+app.use(express.urlencoded({ limit: "10mb", extended: true }));
+
+app.use("/api/upload", uploadCloneLimiter);
+app.use("/api/clone", uploadCloneLimiter);
+app.use("/api/query", llmLimiter);
+app.use("/api/node-summary", llmLimiter);
+app.use("/api/processes", llmLimiter);
+app.use("/api/report", llmLimiter);
+app.use("/api/agent-analysis", llmLimiter);
+app.use("/api/file", fileLimiter);
 
 app.get("/health", (_req, res) => {
   res.status(200).json({ status: "ok" });
@@ -761,12 +878,18 @@ app.post("/api/query", async (req, res) => {
     graphData?: GraphData;
     llmConfig?: LLMConfigPayload;
   };
-  const graphData = resolveGraphData(requestGraphData);
+  const resolved = resolveGraphData(req, requestGraphData);
 
-  if (!question || !graphData) {
-    res.status(400).json({ error: "No graph loaded" });
+  if (!question) {
+    res.status(400).json({ error: "Missing question" });
     return;
   }
+
+  if ("error" in resolved) {
+    sendGraphResolutionError(res, resolved.error);
+    return;
+  }
+  const graphData = resolved.graph;
 
   try {
     const summary = buildCompactGraphSummary(graphData);
@@ -847,14 +970,21 @@ You MUST respond with ONLY valid JSON, no markdown, no backticks:
 });
 
 app.post("/api/node-summary", async (req, res) => {
-  const { graphData, nodeId, label, type } = req.body as {
-    graphData: GraphData;
+  const { graphData: requestGraphData, nodeId, label, type } = req.body as {
+    graphData?: GraphData;
     nodeId: string;
     label: string;
     type: string;
   };
+  const resolved = resolveGraphData(req, requestGraphData);
 
-  if (!graphData || !nodeId || !label || !type) {
+  if ("error" in resolved) {
+    sendGraphResolutionError(res, resolved.error);
+    return;
+  }
+  const graphData = resolved.graph;
+
+  if (!nodeId || !label || !type) {
     res.status(400).json({ error: "Missing graphData, nodeId, label, or type", summary: "" });
     return;
   }
@@ -895,13 +1025,14 @@ Return exactly one sentence with no markdown and no bullets.`;
 
 app.post("/api/processes", async (req, res) => {
   const { graphData: requestGraphData, focusNode } = req.body as { graphData?: GraphData; focusNode?: string };
-  const graphData = resolveGraphData(requestGraphData);
+  const resolved = resolveGraphData(req, requestGraphData);
   const minimumSteps = 3;
 
-  if (!graphData) {
-    res.status(400).json({ error: "No graph loaded" });
+  if ("error" in resolved) {
+    sendGraphResolutionError(res, resolved.error);
     return;
   }
+  const graphData = resolved.graph;
 
   try {
     const summary = buildCompactGraphSummary(graphData);
@@ -999,12 +1130,13 @@ Rules:
 
 app.post("/api/report", async (req, res) => {
   const { graphData: requestGraphData } = req.body as { graphData?: GraphData };
-  const graphData = resolveGraphData(requestGraphData);
+  const resolved = resolveGraphData(req, requestGraphData);
 
-  if (!graphData) {
-    res.status(400).json({ error: "No graph loaded" });
+  if ("error" in resolved) {
+    sendGraphResolutionError(res, resolved.error);
     return;
   }
+  const graphData = resolved.graph;
 
   try {
     const summary = buildCompactGraphSummary(graphData);
@@ -1067,12 +1199,13 @@ Be specific, technical, and useful. Write like a senior engineer.`;
 
 app.post("/api/agent-analysis", async (req, res) => {
   const { graphData: requestGraphData } = req.body as { graphData?: GraphData };
-  const graphData = resolveGraphData(requestGraphData);
+  const resolved = resolveGraphData(req, requestGraphData);
 
-  if (!graphData) {
-    res.status(400).json({ error: "No graph loaded" });
+  if ("error" in resolved) {
+    sendGraphResolutionError(res, resolved.error);
     return;
   }
+  const graphData = resolved.graph;
 
   try {
     const graphSummary = `GRAPH DATA:\n${buildCompactGraphSummary(graphData)}`;
@@ -1271,15 +1404,17 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
-function processSourceFiles(sourceFiles: SourceFile[]): GraphData {
-  fileCache.clear();
+function processSourceFiles(sourceFiles: SourceFile[]): { sessionId: string; graphData: GraphData } {
+  const files = new Map<string, string>();
   for (const file of sourceFiles) {
-    fileCache.set(file.path, file.content);
+    files.set(file.path, file.content);
   }
 
   const graphData = buildGraph(sourceFiles);
-  setGraph(graphData);
-  return graphData;
+  // createSession validates the per-session node/edge caps and throws
+  // GraphTooLargeError before anything is stored.
+  const session = createSession(graphData, files);
+  return { sessionId: session.id, graphData };
 }
 
 function collectSourceFilesFromZip(zip: AdmZip): SourceFile[] {
@@ -1287,15 +1422,21 @@ function collectSourceFilesFromZip(zip: AdmZip): SourceFile[] {
   const sourceFiles: SourceFile[] = [];
   let skippedOversized = 0;
   let skippedUnreadable = 0;
-  let skippedByBudget = 0;
   let totalSourceBytes = 0;
 
   for (const entry of entries) {
-    if (sourceFiles.length >= MAX_SOURCE_FILES) break;
     if (entry.isDirectory) continue;
 
     const entryPath = normalizeRepoPath(entry.entryName);
     if (!isSupportedSourceFile(entryPath)) continue;
+
+    // Reject oversize inputs outright instead of silently sampling a
+    // subset: a sampled graph would give a wrong blast radius.
+    if (sourceFiles.length + skippedOversized + skippedUnreadable >= MAX_SOURCE_FILES) {
+      throw new CloneTooLargeError(
+        `Repository has more than ${MAX_SOURCE_FILES} source files. Try a smaller repository.`,
+      );
+    }
 
     if (entry.header.size > MAX_FILE_BYTES) {
       skippedOversized++;
@@ -1303,8 +1444,9 @@ function collectSourceFilesFromZip(zip: AdmZip): SourceFile[] {
     }
 
     if (totalSourceBytes + entry.header.size > MAX_TOTAL_SOURCE_BYTES) {
-      skippedByBudget++;
-      continue;
+      throw new CloneTooLargeError(
+        "Repository source files exceed the 25MB parser budget. Try a smaller repository.",
+      );
     }
 
     try {
@@ -1316,10 +1458,10 @@ function collectSourceFilesFromZip(zip: AdmZip): SourceFile[] {
     }
   }
 
-  if (skippedOversized > 0 || skippedUnreadable > 0 || skippedByBudget > 0) {
+  if (skippedOversized > 0 || skippedUnreadable > 0) {
     console.warn(
       `[VECTRON] ZIP sampled: skipped ${skippedOversized} oversized file(s) ` +
-        `(>${MAX_FILE_BYTES / 1024}KB), ${skippedUnreadable} unreadable file(s), and ${skippedByBudget} file(s) due to the parser budget. ` +
+        `(>${MAX_FILE_BYTES / 1024}KB) and ${skippedUnreadable} unreadable file(s). ` +
         `Processing ${sourceFiles.length} of eligible source files.`,
     );
   } else {
@@ -1348,8 +1490,24 @@ async function downloadGithubZip(owner: string, repo: string, tempZipPath: strin
         throw new Error(`GitHub ZIP download failed with status ${response.status}`);
       }
 
+      // Reject a too-large archive before buffering / writing it.
+      const contentLength = response.headers.get("content-length");
+      if (contentLength) {
+        const declaredSize = Number(contentLength);
+        if (Number.isFinite(declaredSize) && declaredSize > MAX_UPLOAD_BYTES) {
+          throw new CloneTooLargeError(
+            `Repository archive is larger than ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB. Try ZIP upload instead`,
+          );
+        }
+      }
+
       const arrayBuffer = await withTimeout(response.arrayBuffer(), GITHUB_DOWNLOAD_TIMEOUT_MS);
       const buffer = Buffer.from(arrayBuffer);
+      if (buffer.length > MAX_UPLOAD_BYTES) {
+        throw new CloneTooLargeError(
+          `Repository archive is larger than ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB. Try ZIP upload instead`,
+        );
+      }
       await fs.writeFile(tempZipPath, buffer);
       return;
     } catch (error) {
@@ -1358,6 +1516,10 @@ async function downloadGithubZip(owner: string, repo: string, tempZipPath: strin
       }
 
       if (error instanceof CloneAccessError) {
+        throw error;
+      }
+
+      if (error instanceof CloneTooLargeError) {
         throw error;
       }
 
@@ -1412,7 +1574,9 @@ async function collectSourceFilesFromDirectory(rootDir: string): Promise<SourceF
   return sourceFiles;
 }
 
-async function cloneGithubRepository(githubUrl: string): Promise<GraphData> {
+async function cloneGithubRepository(
+  githubUrl: string,
+): Promise<{ sessionId: string; graphData: GraphData }> {
   const { owner, repo } = parseGitHubRepo(githubUrl);
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vectron-zip-"));
   const tempZipPath = path.join(tempDir, `${repo}.zip`);
@@ -1433,7 +1597,8 @@ async function cloneGithubRepository(githubUrl: string): Promise<GraphData> {
     if (
       error instanceof CloneValidationError ||
       error instanceof CloneTimeoutError ||
-      error instanceof CloneTooLargeError
+      error instanceof CloneTooLargeError ||
+      error instanceof GraphTooLargeError
     ) {
       throw error;
     }
@@ -1490,8 +1655,13 @@ app.post("/api/upload", (req, res) => {
         return;
       }
 
-      res.json(processSourceFiles(sourceFiles));
+      const { sessionId, graphData } = processSourceFiles(sourceFiles);
+      res.json({ ...graphData, sessionId });
     } catch (err: unknown) {
+      if (err instanceof CloneTooLargeError || err instanceof GraphTooLargeError) {
+        res.status(413).json({ error: err.message });
+        return;
+      }
       const message = err instanceof Error ? err.message : "Unknown error";
       console.error("[VECTRON] Upload error:", message);
       res.status(500).json({ error: `Processing failed: ${message}` });
@@ -1503,8 +1673,8 @@ app.post("/api/clone", async (req, res) => {
   const { githubUrl } = req.body as { githubUrl?: string };
 
   try {
-    const graphData = await cloneGithubRepository(githubUrl ?? "");
-    res.json(graphData);
+    const { sessionId, graphData } = await cloneGithubRepository(githubUrl ?? "");
+    res.json({ ...graphData, sessionId });
   } catch (error) {
     if (error instanceof CloneValidationError) {
       res.status(400).json({ error: error.message });
@@ -1516,7 +1686,7 @@ app.post("/api/clone", async (req, res) => {
       return;
     }
 
-    if (error instanceof CloneTooLargeError) {
+    if (error instanceof CloneTooLargeError || error instanceof GraphTooLargeError) {
       res.status(413).json({ error: error.message });
       return;
     }
@@ -1557,9 +1727,28 @@ app.get("/api/file", (req, res) => {
     return;
   }
 
-  const content = fileCache.get(filePath);
+  // Files are scoped to a session: a client may only read files from
+  // the session it created, never another user's files.
+  const sessionId = getSessionIdFromRequest(req);
+  if (!sessionId) {
+    res.status(400).json({ error: "sessionId query parameter is required" });
+    return;
+  }
+
+  const lookup = lookupSession(sessionId);
+  if (lookup.status === "expired") {
+    res.status(410).json({ error: "Session expired. Upload or clone the repository again." });
+    return;
+  }
+  if (lookup.status === "missing") {
+    res.status(404).json({ error: "Session not found. Upload or clone the repository again." });
+    return;
+  }
+
+  touchSession(sessionId);
+  const content = lookup.session.files.get(filePath);
   if (content === undefined) {
-    res.status(404).json({ error: "File not found in cache" });
+    res.status(404).json({ error: "File not found in this session" });
     return;
   }
 
@@ -1585,5 +1774,6 @@ if (isMain) {
     console.log(`VECTRON server listening on port ${PORT}`);
   });
 
+  startSessionSweeper();
   startMCPServer();
 }
