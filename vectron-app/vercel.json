@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "installCommand": "npm ci --prefix client && npm ci --prefix server",
+  "installCommand": "npm ci --include=dev --prefix client && npm ci --include=dev --prefix server",
   "buildCommand": "npm run build --prefix client && npm run build --prefix server && mv client/dist/index.html client/dist/app.html && mv client/dist/landing.html client/dist/index.html",
   "outputDirectory": "client/dist",
   "rewrites": [
