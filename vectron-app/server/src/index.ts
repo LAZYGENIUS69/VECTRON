@@ -25,6 +25,7 @@ import {
 import { startMCPServer } from "./mcp-server";
 
 const app = express();
+app.disable("x-powered-by");
 const PORT = process.env.PORT || 3001;
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -178,8 +179,8 @@ function normalizeLLMConfig(config?: Partial<LLMConfigPayload> | null): CustomLL
   const defaultModels: Record<Exclude<LLMProviderKey, "auto" | "custom">, string> = {
     openai: "gpt-4o",
     anthropic: "claude-sonnet-4-5",
-    groq: "llama-3.3-70b-versatile",
-    cerebras: "llama3.1-8b",
+    groq: "openai/gpt-oss-120b",
+    cerebras: "gpt-oss-120b",
   };
 
   const incomingModel = config?.model?.trim() ?? "";
@@ -242,7 +243,7 @@ export async function callLLM(
       call: async () => {
         const groqClient = new Groq({ apiKey: process.env.GROQ_API_KEY });
         const res = await groqClient.chat.completions.create({
-          model: "llama-3.3-70b-versatile",
+          model: "openai/gpt-oss-120b",
           messages: [
             { role: "system" as const, content: systemPrompt },
             { role: "user" as const, content: userMessage },
@@ -261,7 +262,7 @@ export async function callLLM(
       call: async () => {
         const cerebrasClient = new Cerebras({ apiKey: process.env.CEREBRAS_API_KEY });
         const res = await cerebrasClient.chat.completions.create({
-          model: "llama3.1-8b",
+          model: "gpt-oss-120b",
           messages: [
             { role: "system" as const, content: systemPrompt },
             { role: "user" as const, content: userMessage },

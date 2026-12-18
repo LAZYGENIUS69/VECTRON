@@ -56,8 +56,8 @@ async function buildApiError(res: Response): Promise<Error> {
     let message = res.statusText || `Server error ${res.status}`;
 
     if (contentType.includes('application/json')) {
-        const body = await res.json().catch(() => null) as { error?: string } | null;
-        message = body?.error ?? message;
+        const body = await res.json().catch(() => null) as { error?: string; explanation?: string } | null;
+        message = body?.error ?? body?.explanation ?? message;
     } else {
         const text = await res.text().catch(() => '');
         if (text.trim()) {

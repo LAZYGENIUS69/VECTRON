@@ -29,8 +29,7 @@
         "react-router-dom": "^7.15.1",
         "react-syntax-highlighter": "^16.1.1",
         "sigma": "^3.0.2",
-        "three": "^0.169.0",
-        "vectron": "file:.."
+        "three": "^0.169.0"
     },
     "devDependencies": {
         "@vitejs/plugin-react": "^4.3.0",
