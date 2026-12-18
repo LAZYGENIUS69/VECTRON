@@ -30,6 +30,16 @@ export interface ParsedNode {
   edgeKind: ParsedNodeEdgeKind;
   startLine?: number;
   endLine?: number;
+  /** Callees invoked inside this node only (not merely in the same file). */
+  callees?: string[];
+}
+
+export interface ImportBinding {
+  /** Name used at the call site in this file. */
+  local: string;
+  /** Name as exported by the source module ("default" / "*" for those forms). */
+  imported: string;
+  source: string;
 }
 
 export interface ParsedFile {
@@ -38,6 +48,15 @@ export interface ParsedFile {
   nodes: ParsedNode[];
   imports: string[];
   callees: string[];
+  importBindings: ImportBinding[];
+  /** Callees at module top level, outside any named function. */
+  topLevelCallees: string[];
+  /**
+   * True when callees are attributed to individual callers (JS/TS, Python).
+   * False for the line-based parsers, where only the per-file list exists
+   * and graph-builder falls back to it.
+   */
+  hasPerCallerCallees: boolean;
 }
 
 const MAX_CONTENT_BYTES = 500 * 1024;
@@ -74,6 +93,9 @@ function createEmptyParsedFile(filePath: string, fileNodeType: ParsedFileNodeTyp
     nodes: [],
     imports: [],
     callees: [],
+    importBindings: [],
+    topLevelCallees: [],
+    hasPerCallerCallees: false,
   };
 }
 
@@ -100,15 +122,33 @@ function parseJavaScriptLikeFile(filePath: string, content: string): ParsedFile 
     });
 
     const parsed = createEmptyParsedFile(filePath);
+    parsed.hasPerCallerCallees = true;
     const seenNodes = new Set<string>();
     const seenImports = new Set<string>();
     const seenCallees = new Set<string>();
+    const seenTopLevelCallees = new Set<string>();
+    // caller name -> callees invoked inside that caller only
+    const calleesByCaller = new Map<string, { list: string[]; seen: Set<string> }>();
 
     const addNode = (node: ParsedNode) => {
       const key = `${node.type}:${node.name}`;
       if (seenNodes.has(key)) return;
       seenNodes.add(key);
       parsed.nodes.push(node);
+    };
+
+    const recordCall = (caller: string | null, callee: string) => {
+      addUnique(parsed.callees, seenCallees, callee);
+      if (!caller) {
+        addUnique(parsed.topLevelCallees, seenTopLevelCallees, callee);
+        return;
+      }
+      let entry = calleesByCaller.get(caller);
+      if (!entry) {
+        entry = { list: [], seen: new Set<string>() };
+        calleesByCaller.set(caller, entry);
+      }
+      addUnique(entry.list, entry.seen, callee);
     };
 
     traverse(ast as Parameters<typeof traverse>[0], {
@@ -122,6 +162,16 @@ function parseJavaScriptLikeFile(filePath: string, content: string): ParsedFile 
           endLine: node.loc?.end.line,
         });
         addUnique(parsed.imports, seenImports, src);
+        for (const spec of node.specifiers) {
+          const imported = t.isImportSpecifier(spec)
+            ? t.isIdentifier(spec.imported)
+              ? spec.imported.name
+              : spec.imported.value
+            : t.isImportDefaultSpecifier(spec)
+              ? "default"
+              : "*";
+          parsed.importBindings.push({ local: spec.local.name, imported, source: src });
+        }
       },
 
       FunctionDeclaration({ node }) {
@@ -174,19 +224,58 @@ function parseJavaScriptLikeFile(filePath: string, content: string): ParsedFile 
         });
       },
 
-      CallExpression({ node }) {
+      CallExpression(path) {
+        const { node } = path;
         let name: string | null = null;
         if (t.isIdentifier(node.callee)) {
           name = node.callee.name;
         } else if (t.isMemberExpression(node.callee) && t.isIdentifier(node.callee.property)) {
           name = node.callee.property.name;
         }
+        if (!name) return;
 
-        if (name) {
-          addUnique(parsed.callees, seenCallees, name);
+        // Attribute the call to the innermost enclosing named function,
+        // method, or variable-assigned arrow/function expression. Calls in
+        // anonymous callbacks belong to the named function containing them;
+        // calls outside any function are top-level.
+        let caller: string | null = null;
+        let current: typeof path.parentPath | null = path.parentPath;
+        while (current) {
+          const n = current.node;
+          if (t.isFunctionDeclaration(n) && n.id) {
+            caller = n.id.name;
+            break;
+          }
+          if (
+            (t.isClassMethod(n) || t.isObjectMethod(n)) &&
+            t.isIdentifier(n.key)
+          ) {
+            caller = n.key.name;
+            break;
+          }
+          if (
+            (t.isArrowFunctionExpression(n) || t.isFunctionExpression(n)) &&
+            current.parentPath &&
+            t.isVariableDeclarator(current.parentPath.node) &&
+            t.isIdentifier(current.parentPath.node.id)
+          ) {
+            caller = current.parentPath.node.id.name;
+            break;
+          }
+          if (t.isFunctionExpression(n) && n.id) {
+            caller = n.id.name;
+            break;
+          }
+          current = current.parentPath;
         }
+        recordCall(caller, name);
       },
     });
+
+    for (const node of parsed.nodes) {
+      const entry = calleesByCaller.get(node.name);
+      if (entry && node.type !== "import") node.callees = entry.list;
+    }
 
     return parsed;
   } catch {
@@ -196,9 +285,14 @@ function parseJavaScriptLikeFile(filePath: string, content: string): ParsedFile 
 
 function parsePythonFile(filePath: string, content: string): ParsedFile {
   const parsed = createEmptyParsedFile(filePath);
+  parsed.hasPerCallerCallees = true;
   const seenNodes = new Set<string>();
   const seenImports = new Set<string>();
   const seenCallees = new Set<string>();
+  const seenTopLevelCallees = new Set<string>();
+  const calleesByCaller = new Map<string, { list: string[]; seen: Set<string> }>();
+  // Stack of enclosing defs, innermost last, keyed by indentation.
+  const defStack: { name: string; indent: number }[] = [];
   const lines = content.split(/\r?\n/);
 
   const addNode = (node: ParsedNode) => {
@@ -241,9 +335,29 @@ function parsePythonFile(filePath: string, content: string): ParsedFile {
         endLine: lineNumber,
       });
       addUnique(parsed.imports, seenImports, fromImportMatch[1]);
+      fromImportMatch[2]
+        .replace(/[()]/g, "")
+        .split(",")
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .forEach((part) => {
+          const [imported, local] = part.split(/\s+as\s+/i).map((x) => x.trim());
+          if (imported && imported !== "*") {
+            parsed.importBindings.push({
+              local: local || imported,
+              imported,
+              source: fromImportMatch[1],
+            });
+          }
+        });
     }
 
-    const functionMatch = trimmed.match(/^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+    const indent = line.length - line.trimStart().length;
+    while (defStack.length && indent <= defStack[defStack.length - 1].indent) {
+      defStack.pop();
+    }
+
+    const functionMatch = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
     if (functionMatch) {
       addNode({
         name: functionMatch[1],
@@ -252,6 +366,7 @@ function parsePythonFile(filePath: string, content: string): ParsedFile {
         startLine: lineNumber,
         endLine: lineNumber,
       });
+      defStack.push({ name: functionMatch[1], indent });
     }
 
     const classMatch = trimmed.match(/^class\s+([A-Za-z_][A-Za-z0-9_]*)\b/);
@@ -272,8 +387,24 @@ function parsePythonFile(filePath: string, content: string): ParsedFile {
       const callee = match[1];
       if (PYTHON_CALL_IGNORE.has(callee)) continue;
       addUnique(parsed.callees, seenCallees, callee);
+      const caller = defStack.length ? defStack[defStack.length - 1].name : null;
+      if (!caller) {
+        addUnique(parsed.topLevelCallees, seenTopLevelCallees, callee);
+      } else {
+        let entry = calleesByCaller.get(caller);
+        if (!entry) {
+          entry = { list: [], seen: new Set<string>() };
+          calleesByCaller.set(caller, entry);
+        }
+        addUnique(entry.list, entry.seen, callee);
+      }
     }
   });
+
+  for (const node of parsed.nodes) {
+    const entry = calleesByCaller.get(node.name);
+    if (entry && node.type !== "import") node.callees = entry.list;
+  }
 
   return parsed;
 }

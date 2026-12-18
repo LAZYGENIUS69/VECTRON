@@ -100,7 +100,7 @@ function resolveImport(importerPath: string, specifier: string, knownPaths: Set<
   } else if (specifier.includes(".")) {
     bases = [specifier.replace(/\./g, "/")];
   } else {
-    return null;
+    bases = [specifier];
   }
 
   for (const baseCandidate of bases) {
@@ -108,6 +108,20 @@ function resolveImport(importerPath: string, specifier: string, knownPaths: Set<
       const candidate = `${baseCandidate}${extension}`.replace(/\\/g, "/");
       if (knownPaths.has(candidate)) return candidate;
     }
+  }
+
+  // Bare module names (e.g. Python `from payments import handle_request`
+  // for src/payments.py): accept only an unambiguous suffix match.
+  if (!specifier.startsWith(".") && !specifier.includes("/")) {
+    const matches = new Set<string>();
+    for (const known of knownPaths) {
+      for (const extension of extensionCandidates) {
+        if (extension && known.endsWith(`/${specifier}${extension}`)) {
+          matches.add(known);
+        }
+      }
+    }
+    if (matches.size === 1) return [...matches][0];
   }
 
   return null;
@@ -174,8 +188,10 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
     });
   }
 
-  const callableNameToIds = new Map<string, string[]>();
-  const fileMetadata = new Map<string, { callees: string[]; fileNodeId: string }>();
+  // name -> every callable with that name, with the file defining it
+  const callablesByName = new Map<string, { id: string; filePath: string }[]>();
+  // "filePath\0name" -> node id, for per-caller attribution
+  const nodeIdByFileAndName = new Map<string, string>();
 
   for (const file of files) {
     const parsed = parsedFiles.get(file.path);
@@ -199,11 +215,15 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
         module: mod,
       });
 
+      if (parsedNode.type !== "import") {
+        nodeIdByFileAndName.set(`${file.path}\0${parsedNode.name}`, nodeId);
+      }
+
       if (CALLABLE_NODE_TYPES.has(parsedNode.type)) {
-        if (!callableNameToIds.has(parsedNode.name)) {
-          callableNameToIds.set(parsedNode.name, []);
+        if (!callablesByName.has(parsedNode.name)) {
+          callablesByName.set(parsedNode.name, []);
         }
-        callableNameToIds.get(parsedNode.name)!.push(nodeId);
+        callablesByName.get(parsedNode.name)!.push({ id: nodeId, filePath: file.path });
       }
 
       if (parsedNode.type !== "import") {
@@ -231,36 +251,101 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
       });
     });
 
-    fileMetadata.set(file.path, {
-      callees: parsed.callees,
-      fileNodeId,
-    });
   }
 
+  // CALLS edges, resolved by scope rather than by name alone.
+  //
+  // Resolution order for a callee used in file F:
+  //   1. An import binding in F (including aliases): only the callable of
+  //      the imported name in the resolved source file. A binding to an
+  //      external/unresolved module produces no edge -- never a same-named
+  //      function elsewhere in the graph.
+  //   2. A callable with that name defined in F itself.
+  //   3. Callables with that name in files F imports (covers namespace /
+  //      default / member calls, e.g. payments.handleRequest()).
+  //   4. The single callable with that name in the whole graph, if unique.
+  //   5. Otherwise the name is ambiguous and no edge is emitted. Linking
+  //      every same-named function (the old behaviour) made blast radius
+  //      flag files that never touch the changed code; a missing edge for
+  //      a genuinely ambiguous call is the safer error for this tool.
+  const seenCallEdges = new Set<string>();
+  const addCallEdge = (sourceId: string, targetId: string) => {
+    if (sourceId === targetId) return;
+    const key = `${sourceId}\0${targetId}`;
+    if (seenCallEdges.has(key)) return;
+    seenCallEdges.add(key);
+    edges.push({ id: uid("e"), source: sourceId, target: targetId, kind: "CALLS" });
+  };
+
   for (const file of files) {
-    const metadata = fileMetadata.get(file.path);
-    if (!metadata) continue;
+    const parsed = parsedFiles.get(file.path);
+    if (!parsed) continue;
+    const fileNodeId = fileNodeMap.get(file.path)!;
 
-    const sourceNodeIds = nodes
-      .filter((node) => NON_FILE_NODE_TYPES.has(node.type) && node.type !== "import" && node.filePath === file.path)
-      .map((node) => node.id);
+    const importedFilePaths = new Set<string>();
+    for (const specifier of parsed.imports) {
+      const targetPath = resolveImport(file.path, specifier, knownPaths);
+      if (targetPath) importedFilePaths.add(targetPath);
+    }
+    const bindingByLocal = new Map(parsed.importBindings.map((b) => [b.local, b]));
 
-    metadata.callees.forEach((callee) => {
-      const targetIds = callableNameToIds.get(callee);
-      if (!targetIds) return;
+    const resolveCallee = (callee: string): string[] => {
+      const binding = bindingByLocal.get(callee);
+      if (binding) {
+        if (binding.imported === "default" || binding.imported === "*") return [];
+        const sourcePath = resolveImport(file.path, binding.source, knownPaths);
+        if (!sourcePath) return [];
+        return (callablesByName.get(binding.imported) ?? [])
+          .filter((c) => c.filePath === sourcePath)
+          .map((c) => c.id);
+      }
 
-      sourceNodeIds.forEach((sourceId) => {
-        targetIds.forEach((targetId) => {
-          if (sourceId === targetId) return;
-          edges.push({
-            id: uid("e"),
-            source: sourceId,
-            target: targetId,
-            kind: "CALLS",
-          });
-        });
-      });
-    });
+      const candidates = callablesByName.get(callee) ?? [];
+      if (!candidates.length) return [];
+
+      const sameFile = candidates.filter((c) => c.filePath === file.path);
+      if (sameFile.length) return sameFile.map((c) => c.id);
+
+      const inImported = candidates.filter((c) => importedFilePaths.has(c.filePath));
+      if (inImported.length) return inImported.map((c) => c.id);
+
+      if (candidates.length === 1) return [candidates[0].id];
+      return [];
+    };
+
+    if (parsed.hasPerCallerCallees) {
+      // Each function is a source only for the callees inside it.
+      for (const parsedNode of parsed.nodes) {
+        if (!parsedNode.callees?.length) continue;
+        const sourceId = nodeIdByFileAndName.get(`${file.path}\0${parsedNode.name}`);
+        if (!sourceId) continue;
+        for (const callee of parsedNode.callees) {
+          resolveCallee(callee).forEach((targetId) => addCallEdge(sourceId, targetId));
+        }
+      }
+      // Module top-level calls belong to the file node.
+      for (const callee of parsed.topLevelCallees) {
+        resolveCallee(callee).forEach((targetId) => addCallEdge(fileNodeId, targetId));
+      }
+    } else {
+      // Line-based parsers (Java/Kotlin) only know callees per file, so
+      // every callable in the file remains a possible source -- but the
+      // target is still scope-resolved instead of name-matched globally.
+      const sourceNodeIds = nodes
+        .filter(
+          (node) =>
+            NON_FILE_NODE_TYPES.has(node.type) &&
+            node.type !== "import" &&
+            node.filePath === file.path
+        )
+        .map((node) => node.id);
+      for (const callee of parsed.callees) {
+        const targetIds = resolveCallee(callee);
+        for (const sourceId of sourceNodeIds) {
+          targetIds.forEach((targetId) => addCallEdge(sourceId, targetId));
+        }
+      }
+    }
   }
 
   const outDegree = new Map<string, number>();

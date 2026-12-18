@@ -33,19 +33,19 @@ const PROVIDER_OPTIONS: Array<{ value: LLMProvider; label: string }> = [
 ];
 
 const MODEL_PLACEHOLDERS: Record<LLMProvider, string> = {
-    auto: 'llama-3.3-70b-versatile (default)',
+    auto: 'openai/gpt-oss-120b (default)',
     openai: 'gpt-4o',
     anthropic: 'claude-sonnet-4-5',
-    groq: 'llama-3.3-70b-versatile',
-    cerebras: 'llama3.1-8b',
+    groq: 'openai/gpt-oss-120b',
+    cerebras: 'gpt-oss-120b',
     custom: 'your-model-name',
 };
 
 const DEFAULT_MODEL_VALUES: Record<Exclude<LLMProvider, 'auto' | 'custom'>, string> = {
     openai: 'gpt-4o',
     anthropic: 'claude-sonnet-4-5',
-    groq: 'llama-3.3-70b-versatile',
-    cerebras: 'llama3.1-8b',
+    groq: 'openai/gpt-oss-120b',
+    cerebras: 'gpt-oss-120b',
 };
 
 function isLLMProvider(value: string): value is LLMProvider {
@@ -223,10 +223,11 @@ export default function QueryPanel({
                 onQueryResult(data.relevantNodes);
                 setHasResult(true);
             }
-        } catch {
+        } catch (error) {
+            const detail = error instanceof Error && error.message ? error.message : 'Unknown error';
             setHistory((prev) => [
                 ...prev,
-                { role: 'ai', content: 'ERROR: Could not analyze codebase. Ensure the backend is running.' },
+                { role: 'ai', content: `ERROR: Could not analyze codebase. ${detail}` },
             ]);
         } finally {
             setLoading(false);
