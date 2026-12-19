@@ -1,62 +1,38 @@
-import path from "path";
 import * as babelParser from "@babel/parser";
 import traverse from "@babel/traverse";
 import * as t from "@babel/types";
+import { utf8ByteLength } from "./classify.js";
+import { basename, extname, normalizeRepoPath } from "./path.js";
+import type {
+  ImportBinding,
+  ParsedFile,
+  ParsedFileNodeType,
+  ParsedNode,
+} from "./types.js";
 
-export type ParsedNodeType =
-  | "class"
-  | "method"
-  | "function"
-  | "import"
-  | "python_function"
-  | "python_class"
-  | "java_class"
-  | "java_interface"
-  | "java_enum"
-  | "java_method"
-  | "kotlin_class"
-  | "kotlin_fun"
-  | "kotlin_object"
-  | "android_component"
-  | "config"
-  | "doc";
+export type {
+  ImportBinding,
+  ParsedFile,
+  ParsedFileNodeType,
+  ParsedNode,
+  ParsedNodeEdgeKind,
+  ParsedNodeType,
+} from "./types.js";
 
-export type ParsedNodeEdgeKind = "DEFINES" | "CONTAINS" | "DOCUMENTS";
-export type ParsedFileNodeType = "file" | "doc";
+export const DEFAULT_MAX_PARSE_BYTES = 2 * 1024 * 1024;
+export const TOO_LARGE_FOR_AST_REASON = "too_large_for_ast";
 
-export interface ParsedNode {
-  name: string;
-  type: ParsedNodeType;
-  edgeKind: ParsedNodeEdgeKind;
-  startLine?: number;
-  endLine?: number;
-  /** Callees invoked inside this node only (not merely in the same file). */
-  callees?: string[];
+export interface ParseOptions {
+  /** Files bigger than this (UTF-8 bytes) get the import-only fallback. */
+  maxParseBytes?: number;
 }
 
-export interface ImportBinding {
-  /** Name used at the call site in this file. */
-  local: string;
-  /** Name as exported by the source module ("default" / "*" for those forms). */
-  imported: string;
-  source: string;
-}
-
-export interface ParsedFile {
-  filePath: string;
-  fileNodeType: ParsedFileNodeType;
-  nodes: ParsedNode[];
-  imports: string[];
-  callees: string[];
-  importBindings: ImportBinding[];
-  /** Callees at module top level, outside any named function. */
-  topLevelCallees: string[];
-  /**
-   * True when callees are attributed to individual callers (JS/TS, Python).
-   * False for the line-based parsers, where only the per-file list exists
-   * and graph-builder falls back to it.
-   */
-  hasPerCallerCallees: boolean;
+/** Read VECTRON_MAX_PARSE_BYTES without importing Node APIs. */
+export function resolveMaxParseBytes(): number {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  const raw = env?.VECTRON_MAX_PARSE_BYTES;
+  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_PARSE_BYTES;
 }
 
 const MAX_CONTENT_BYTES = 500 * 1024;
@@ -96,6 +72,7 @@ function createEmptyParsedFile(filePath: string, fileNodeType: ParsedFileNodeTyp
     importBindings: [],
     topLevelCallees: [],
     hasPerCallerCallees: false,
+    parsed: true,
   };
 }
 
@@ -790,72 +767,135 @@ function parseProguardFile(filePath: string, content: string): ParsedFile {
 
 // ─── Main dispatch ────────────────────────────────────────────────────────────
 
-export function parseFile(filePath: string, content: string): ParsedFile | null {
-  if (Buffer.byteLength(content, "utf-8") > MAX_CONTENT_BYTES) {
-    return null;
+const JS_LIKE_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
+
+// Line-bounded on purpose: unbounded [^'"]* scans made 2 MB+ files
+// quadratic when an export had no from-clause.
+const IMPORT_ONLY_PATTERNS = [
+  /\bimport\s+(?:[^'"\n;]*?\s+from\s+)?["']([^"'\n]+)["']/g,
+  /\bexport\s+[^'"\n;]*?\s+from\s+["']([^"'\n]+)["']/g,
+  /\brequire\s*\(\s*["']([^"'\n]+)["']\s*\)/g,
+  /\bimport\s*\(\s*["']([^"'\n]+)["']\s*\)/g,
+];
+
+/**
+ * Import-only scan for files too large to AST-parse. The file stays in the
+ * graph (imports + IMPORTS edges) and is reported as parsed:false.
+ */
+export function scanImportsOnly(filePath: string, content: string): ParsedFile {
+  const parsed = createEmptyParsedFile(filePath, filePath.toLowerCase().endsWith(".md") ? "doc" : "file");
+  parsed.parsed = false;
+  parsed.reason = TOO_LARGE_FOR_AST_REASON;
+  const seenImports = new Set<string>();
+  const seenBindings = new Set<string>();
+
+  for (const pattern of IMPORT_ONLY_PATTERNS) {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(content)) !== null) {
+      addUnique(parsed.imports, seenImports, match[1]);
+    }
   }
 
-  const ext = path.extname(filePath).toLowerCase();
-  const base = path.basename(filePath).toLowerCase();
+  // Best-effort bindings for `import { a as b } from "x"`.
+  const namedImport = /\bimport\s*\{([^}\n]*)\}\s*from\s*["']([^"'\n]+)["']/g;
+  let named: RegExpExecArray | null;
+  while ((named = namedImport.exec(content)) !== null) {
+    for (const part of named[1].split(",")) {
+      const trimmedPart = part.trim();
+      if (!trimmedPart) continue;
+      const [importedRaw, localRaw] = trimmedPart.split(/\s+as\s+/);
+      const imported = importedRaw.replace(/^type\s+/, "").trim();
+      const local = (localRaw ?? imported).trim();
+      if (!imported || !local) continue;
+      const key = `${local}\0${imported}\0${named[2]}`;
+      if (seenBindings.has(key)) continue;
+      seenBindings.add(key);
+      parsed.importBindings.push({ local, imported, source: named[2] });
+    }
+  }
+
+  return parsed;
+}
+
+function isOverAstThreshold(content: string, maxParseBytes: number): boolean {
+  // UTF-8 bytes are never fewer than UTF-16 code units.
+  if (content.length > maxParseBytes) return true;
+  return utf8ByteLength(content) > maxParseBytes;
+}
+
+export function parseFile(
+  filePath: string,
+  content: string,
+  options: ParseOptions = {},
+): ParsedFile | null {
+  const normalizedPath = normalizeRepoPath(filePath);
+  const ext = extname(normalizedPath);
+  const base = basename(normalizedPath).toLowerCase();
+  const maxParseBytes = options.maxParseBytes ?? resolveMaxParseBytes();
+
+  if (JS_LIKE_EXTENSIONS.has(ext) && isOverAstThreshold(content, maxParseBytes)) {
+    return scanImportsOnly(normalizedPath, content);
+  }
 
   try {
     // JavaScript / TypeScript
-    if ([".js", ".jsx", ".ts", ".tsx"].includes(ext)) {
-      return parseJavaScriptLikeFile(filePath, content);
+    if (JS_LIKE_EXTENSIONS.has(ext)) {
+      return parseJavaScriptLikeFile(normalizedPath, content);
     }
 
     // Python
     if (ext === ".py") {
-      return parsePythonFile(filePath, content);
+      return parsePythonFile(normalizedPath, content);
     }
 
     // Java
     if (ext === ".java") {
-      return parseJavaFile(filePath, content);
+      return parseJavaFile(normalizedPath, content);
     }
 
     // Kotlin
     if (ext === ".kt" || ext === ".kts") {
-      return parseKotlinFile(filePath, content);
+      return parseKotlinFile(normalizedPath, content);
     }
 
     // Android XML (layouts, manifests, resources, navigation)
     if (ext === ".xml") {
-      return parseAndroidXmlFile(filePath, content);
+      return parseAndroidXmlFile(normalizedPath, content);
     }
 
     // Gradle build files
     if (ext === ".gradle" || base === "build.gradle" || base === "settings.gradle" || base === "build.gradle.kts") {
-      return parseGradleFile(filePath, content);
+      return parseGradleFile(normalizedPath, content);
     }
 
     // ProGuard / R8 rules
     if (ext === ".pro" || base === "proguard-rules.pro") {
-      return parseProguardFile(filePath, content);
+      return parseProguardFile(normalizedPath, content);
     }
 
     // JSON (package.json, gradle.properties etc.)
     if (ext === ".json") {
-      return parseJsonFile(filePath, content);
+      return parseJsonFile(normalizedPath, content);
     }
 
     // YAML
     if (ext === ".yaml" || ext === ".yml") {
-      return parseYamlFile(filePath, content);
+      return parseYamlFile(normalizedPath, content);
     }
 
     // Markdown docs
     if (ext === ".md") {
-      return parseMarkdownFile(filePath, content);
+      return parseMarkdownFile(normalizedPath, content);
     }
 
     // .properties files (gradle.properties, local.properties)
     if (ext === ".properties") {
-      return parseYamlFile(filePath, content); // key: value format compatible
+      return parseYamlFile(normalizedPath, content); // key: value format compatible
     }
 
     return null;
   } catch {
-    return createEmptyParsedFile(filePath, ext === ".md" ? "doc" : "file");
+    return createEmptyParsedFile(normalizedPath, ext === ".md" ? "doc" : "file");
   }
 }

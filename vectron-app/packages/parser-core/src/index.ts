@@ -1,0 +1,55 @@
+export {
+  buildGraph,
+  buildGraphWithReport,
+  type AmbiguousCall,
+  type BuildGraphOptions,
+  type BuildGraphResult,
+  type IngestReport,
+} from "./graph-builder.js";
+export {
+  DEFAULT_MAX_PARSE_BYTES,
+  TOO_LARGE_FOR_AST_REASON,
+  parseFile,
+  resolveMaxParseBytes,
+  scanImportsOnly,
+  type ParseOptions,
+} from "./parser.js";
+export {
+  classifyFile,
+  classifyFiles,
+  isBinaryContent,
+  isGeneratedContent,
+  isIgnoredDirPath,
+  isMinifiedContent,
+  isSupportedSourcePath,
+  skipReasonFor,
+  utf8ByteLength,
+  type ClassifiedFile,
+  type ClassifyResult,
+  type FileCandidate,
+} from "./classify.js";
+export {
+  basename,
+  dirname,
+  extractModule,
+  extname,
+  joinPath,
+  normalizeRepoPath,
+} from "./path.js";
+export type {
+  EdgeKind,
+  GraphData,
+  GraphEdge,
+  GraphNode,
+  GraphNodeType,
+  ImportBinding,
+  NodeKind,
+  ParsedFile,
+  ParsedFileNodeType,
+  ParsedNode,
+  ParsedNodeEdgeKind,
+  ParsedNodeType,
+  SkippedFile,
+  SkipReason,
+  SourceFile,
+} from "./types.js";

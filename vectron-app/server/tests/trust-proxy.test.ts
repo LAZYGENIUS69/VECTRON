@@ -11,6 +11,10 @@ import app from "../src/index";
 let server: Server;
 let base: string;
 
+// Legacy server ingest is opt-in (VECTRON_SERVER_INGEST=1); enable it so the
+// clone route validation runs as before.
+process.env.VECTRON_SERVER_INGEST = "1";
+
 beforeAll(async () => {
   await new Promise<void>((resolve) => {
     server = app.listen(0, () => resolve());

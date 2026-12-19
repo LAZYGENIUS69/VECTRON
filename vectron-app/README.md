@@ -5,7 +5,8 @@
 This directory contains the runnable VECTRON application:
 
 - `client/`: React, TypeScript, Vite, Sigma.js graph workspace.
-- `server/`: Express API, parser pipeline, graph builder, AI routes, MCP server.
+- `server/`: Express API, AI routes, MCP server.
+- `packages/parser-core/`: shared parser and graph builder (browser + Node, no Node-only APIs).
 
 ---
 
@@ -13,10 +14,11 @@ This directory contains the runnable VECTRON application:
 
 ```bash
 cd vectron-app
-npm install --prefix client
-npm install --prefix server
+npm install --include=dev
 npm run dev
 ```
+
+`npm run dev` builds `packages/parser-core` first, then starts client and server.
 
 Open the running services:
 
@@ -76,6 +78,12 @@ TRUST_PROXY_HOPS=1
 ZIP_MAX_COMPRESSION_RATIO=200
 ZIP_MAX_UNCOMPRESSED_BYTES=1073741824
 ZIP_PARSE_BUDGET_MS=30000
+# JS/TS files larger than this are kept in the graph with an import-only scan
+# (parsed:false, reason: too_large_for_ast). Default 2 MB.
+VECTRON_MAX_PARSE_BYTES=2097152
+# Legacy server-side ingest (/api/upload, /api/clone) is off unless set to 1.
+# Ingest normally runs in the browser.
+VECTRON_SERVER_INGEST=
 ```
 
 ---
@@ -116,15 +124,15 @@ vectron-app/
 |   |   |-- types/            Shared graph types
 |   |   `-- App.tsx           Main workspace shell
 |   `-- package.json
+|-- packages/
+|   `-- parser-core/         Shared parser + graph builder (ESM, browser-safe)
 |-- server/
 |   |-- src/
 |   |   |-- index.ts          Express API and AI routes
-|   |   |-- parser.ts         Source parsing pipeline
-|   |   |-- graph-builder.ts  Graph construction logic
 |   |   |-- graph-store.ts    In-memory graph state
 |   |   `-- mcp-server.ts     MCP SSE tools
 |   `-- package.json
-`-- package.json              Workspace scripts
+`-- package.json              npm workspaces and scripts
 ```
 
 ---

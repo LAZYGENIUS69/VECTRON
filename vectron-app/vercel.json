@@ -1,7 +1,7 @@
 {
   "version": 2,
-  "installCommand": "npm ci --include=dev --prefix client && npm ci --include=dev --prefix server",
-  "buildCommand": "npm run build --prefix client && npm run build --prefix server && mv client/dist/index.html client/dist/app.html && mv client/dist/landing.html client/dist/index.html",
+  "installCommand": "npm ci --include=dev",
+  "buildCommand": "npm run build -w @vectron/parser-core && npm run build -w vectron-client && npm run build -w vectron-server && mv client/dist/index.html client/dist/app.html && mv client/dist/landing.html client/dist/index.html",
   "outputDirectory": "client/dist",
   "headers": [
     {

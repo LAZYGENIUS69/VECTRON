@@ -1,12 +1,11 @@
 /**
- * S9: zip-slip path normalization and zip-bomb guards (ratio, budget,
- * partial result plus warning).
+ * ZIP memory-bomb guards. Size/count caps were removed in Phase A: huge
+ * files are never rejected, they reach the parser fallback.
  */
 import { describe, expect, it } from "vitest";
 import {
   collectSourceFilesFromZipEntries,
   normalizeZipEntryPath,
-  ZipLimitError,
   type ZipCollectOptions,
   type ZipEntryLike,
 } from "../src/zip-safety";
@@ -22,9 +21,6 @@ function entry(name: string, content: string, overrides: Partial<ZipEntryLike["h
 }
 
 const baseOptions: ZipCollectOptions = {
-  maxFileBytes: 10 * 1024 * 1024,
-  maxSourceFiles: 100,
-  maxTotalSourceBytes: 100 * 1024 * 1024,
   maxCompressionRatio: 200,
   maxUncompressedBytes: 100 * 1024 * 1024,
   budgetMs: 30_000,
@@ -92,10 +88,11 @@ describe("zip-bomb guards", () => {
     expect(result.warnings.join(" ")).toContain("partial");
   });
 
-  it("keeps the existing hard file-count limit for now", () => {
-    const entries = Array.from({ length: 4 }, (_, i) => entry(`src/f${i}.js`, `export const f${i} = ${i};`));
-    expect(() =>
-      collectSourceFilesFromZipEntries(entries, { ...baseOptions, maxSourceFiles: 2 }),
-    ).toThrow(ZipLimitError);
+  it("does not reject large files or large file counts (no size caps)", () => {
+    const entries = Array.from({ length: 3000 }, (_, i) => entry(`src/f${i}.js`, `export const f${i} = ${i};`));
+    entries.push(entry("src/big.js", "x".repeat(3_000_000)));
+    const result = collectSourceFilesFromZipEntries(entries, baseOptions);
+    expect(result.files.length).toBe(3001);
+    expect(result.partial).toBe(false);
   });
 });

@@ -4,4 +4,4 @@ export type {
   GraphEdge,
   GraphNode,
   NodeKind,
-} from "../graph-builder";
+} from "@vectron/parser-core";

@@ -1,16 +1,22 @@
 {
-    "name": "vectron",
-    "version": "1.0.0",
-    "description": "Interactive Structural Code Intelligence & Safe Refactor Simulation",
-    "private": true,
-    "scripts": {
-        "dev": "concurrently \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
-        "install:all": "npm install --prefix server && npm install --prefix client",
-        "build": "npm install --include=dev --prefix client && npm run build --prefix client && npm install --include=dev --prefix server && npm run build --prefix server",
-        "start": "npm run start --prefix server"
-    },
-    "devDependencies": {
-        "concurrently": "^8.2.2"
-    },
-    "license": "MIT"
+  "name": "vectron",
+  "version": "1.0.0",
+  "description": "Interactive Structural Code Intelligence & Safe Refactor Simulation",
+  "private": true,
+  "workspaces": [
+    "packages/parser-core",
+    "client",
+    "server"
+  ],
+  "scripts": {
+    "dev": "npm run build -w @vectron/parser-core && concurrently \"npm run dev -w vectron-server\" \"npm run dev -w vectron-client\"",
+    "install:all": "npm install --include=dev",
+    "build": "npm run build -w @vectron/parser-core && npm run build -w vectron-client && npm run build -w vectron-server",
+    "test": "npm run test -w @vectron/parser-core && npm run test -w vectron-server",
+    "start": "npm run start -w vectron-server"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  },
+  "license": "MIT"
 }
