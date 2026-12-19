@@ -17,6 +17,10 @@ import { clearSessions } from "../src/graph-store";
 let server: Server;
 let base: string;
 
+// Legacy server ingest is opt-in (VECTRON_SERVER_INGEST=1); enable it so the
+// clone route runs its validation and rate limiter as before.
+process.env.VECTRON_SERVER_INGEST = "1";
+
 beforeAll(async () => {
   clearSessions();
   await new Promise<void>((resolve) => {

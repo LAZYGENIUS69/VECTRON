@@ -1,68 +1,52 @@
-import path from "path";
-import { parseFile } from "./parser";
+import { classifyFile, utf8ByteLength } from "./classify.js";
+import { basename, dirname, extractModule, joinPath } from "./path.js";
+import { parseFile, type ParseOptions } from "./parser.js";
+import type {
+  EdgeKind,
+  GraphData,
+  GraphEdge,
+  GraphNode,
+  GraphNodeType,
+  NodeKind,
+  ParsedFile,
+  SkippedFile,
+  SourceFile,
+} from "./types.js";
 
-export type NodeKind = "file" | "function";
-export type EdgeKind =
-  | "IMPORTS"
-  | "CALLS"
-  | "CONTAINS"
-  | "DEFINES"
-  | "EXTENDS"
-  | "DOCUMENTS";
+export type { EdgeKind, GraphData, GraphEdge, GraphNode, GraphNodeType, NodeKind } from "./types.js";
 
-export type GraphNodeType =
-  | "file"
-  | "function"
-  | "class"
-  | "method"
-  | "import"
-  | "python_function"
-  | "python_class"
-  | "java_class"
-  | "java_interface"
-  | "java_enum"
-  | "java_method"
-  | "kotlin_class"
-  | "kotlin_fun"
-  | "kotlin_object"
-  | "android_component"
-  | "config"
-  | "doc";
+export interface BuildGraphOptions extends ParseOptions {}
 
-export interface GraphNode {
-  id: string;
-  label: string;
-  type: GraphNodeType;
-  fileId: string;
-  filePath: string;
-  startLine?: number;
-  endLine?: number;
-  centrality: number;
-  module: string;
+export interface AmbiguousCall {
+  file: string;
+  callee: string;
+  /** Number of same-named callables across the graph. */
+  candidates: number;
 }
 
-export interface GraphEdge {
-  id: string;
-  source: string;
-  target: string;
-  kind: EdgeKind;
+export interface IngestReport {
+  /** Total files passed to the builder. */
+  totalFiles: number;
+  /** Files that were parsed (or got the import-only fallback). */
+  parsedFiles: number;
+  /** Files skipped by classification (never silently dropped). */
+  skippedFiles: number;
+  /** Files skipped by classification, with a reason and byte size. */
+  skipped: SkippedFile[];
+  /** JS/TS files over VECTRON_MAX_PARSE_BYTES: in the graph, import-only scan. */
+  tooLargeForAst: { path: string; bytes: number }[];
+  /** Calls with no import scope and several same-named targets: no edge emitted. */
+  ambiguousCalls: AmbiguousCall[];
 }
 
-export interface GraphData {
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-  crossModuleEdges: number;
+export interface BuildGraphResult {
+  graph: GraphData;
+  report: IngestReport;
 }
 
 let _seq = 0;
 function uid(prefix: string): string {
   return `${prefix}_${++_seq}`;
-}
-
-function extractModule(filePath: string): string {
-  const parts = filePath.replace(/\\/g, "/").split("/");
-  if (parts.length > 1) return parts[0];
-  return "root";
 }
 
 function resolveRelativePythonImport(importerPath: string, specifier: string): string {
@@ -73,28 +57,31 @@ function resolveRelativePythonImport(importerPath: string, specifier: string): s
   const first = parts[0];
   const dotCount = Number(first.replace(/[^0-9]/g, "")) || 1;
   const remainder = specifier.slice(dotCount).replace(/\./g, "/");
-  const baseParts = path.dirname(importerPath).replace(/\\/g, "/").split("/");
+  const baseParts = dirname(importerPath)
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part !== "" && part !== ".");
   const keepLength = Math.max(0, baseParts.length - (dotCount - 1));
   const rootPath = baseParts.slice(0, keepLength).join("/");
   return [rootPath, remainder].filter(Boolean).join("/");
 }
 
-function resolveImport(importerPath: string, specifier: string, knownPaths: Set<string>): string | null {
-  const extensionCandidates = [
-    "",
-    ".ts", ".tsx", ".js", ".jsx",
-    ".py",
-    ".java", ".kt", ".kts",
-    ".json", ".yaml", ".yml", ".md", ".xml",
-    "/index.ts", "/index.tsx", "/index.js", "/index.jsx",
-    "/__init__.py",
-  ];
+const EXTENSION_CANDIDATES = [
+  "",
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ".py",
+  ".java", ".kt", ".kts",
+  ".json", ".yaml", ".yml", ".md", ".xml",
+  "/index.ts", "/index.tsx", "/index.js", "/index.jsx",
+  "/__init__.py",
+];
 
+function resolveImport(importerPath: string, specifier: string, knownPaths: Set<string>): string | null {
   let bases: string[] = [];
 
   if (specifier.startsWith("./") || specifier.startsWith("../")) {
-    const base = path.dirname(importerPath);
-    bases = [path.join(base, specifier).replace(/\\/g, "/")];
+    const base = dirname(importerPath);
+    bases = [joinPath(base, specifier)];
   } else if (/^\.+[A-Za-z0-9_.-]*$/.test(specifier)) {
     bases = [resolveRelativePythonImport(importerPath, specifier)];
   } else if (specifier.includes(".")) {
@@ -104,7 +91,7 @@ function resolveImport(importerPath: string, specifier: string, knownPaths: Set<
   }
 
   for (const baseCandidate of bases) {
-    for (const extension of extensionCandidates) {
+    for (const extension of EXTENSION_CANDIDATES) {
       const candidate = `${baseCandidate}${extension}`.replace(/\\/g, "/");
       if (knownPaths.has(candidate)) return candidate;
     }
@@ -115,7 +102,7 @@ function resolveImport(importerPath: string, specifier: string, knownPaths: Set<
   if (!specifier.startsWith(".") && !specifier.includes("/")) {
     const matches = new Set<string>();
     for (const known of knownPaths) {
-      for (const extension of extensionCandidates) {
+      for (const extension of EXTENSION_CANDIDATES) {
         if (extension && known.endsWith(`/${specifier}${extension}`)) {
           matches.add(known);
         }
@@ -159,19 +146,45 @@ const NON_FILE_NODE_TYPES = new Set<GraphNodeType>([
   "doc",
 ]);
 
-export function buildGraph(files: { path: string; content: string }[]): GraphData {
+export function buildGraph(files: SourceFile[], options: BuildGraphOptions = {}): GraphData {
+  return buildGraphWithReport(files, options).graph;
+}
+
+export function buildGraphWithReport(
+  files: SourceFile[],
+  options: BuildGraphOptions = {},
+): BuildGraphResult {
   _seq = 0;
   const nodes: GraphNode[] = [];
   const edges: GraphEdge[] = [];
   const fileNodeMap = new Map<string, string>();
-  const knownPaths = new Set(files.map((file) => file.path));
-  const parsedFiles = new Map<string, ReturnType<typeof parseFile>>();
+  const knownPaths = new Set<string>();
+  const parsedFiles = new Map<string, ParsedFile | null>();
+  const skipped: SkippedFile[] = [];
+  const tooLargeForAst: { path: string; bytes: number }[] = [];
+  const included: SourceFile[] = [];
 
-  files.forEach((file) => {
-    parsedFiles.set(file.path, parseFile(file.path, file.content));
-  });
-
+  // Classification first: skipped entries are reported, never dropped silently.
   for (const file of files) {
+    const normalized = file.path.replace(/\\/g, "/").replace(/^\.\//, "");
+    const skip = classifyFile({ path: normalized, content: file.content });
+    if (skip) {
+      skipped.push(skip);
+      continue;
+    }
+    included.push({ path: normalized, content: file.content });
+  }
+
+  for (const file of included) {
+    knownPaths.add(file.path);
+    const parsed = parseFile(file.path, file.content, { maxParseBytes: options.maxParseBytes });
+    parsedFiles.set(file.path, parsed);
+    if (parsed && parsed.parsed === false) {
+      tooLargeForAst.push({ path: file.path, bytes: utf8ByteLength(file.content) });
+    }
+  }
+
+  for (const file of included) {
     const nodeId = uid("file");
     const mod = extractModule(file.path);
     const parsed = parsedFiles.get(file.path);
@@ -179,7 +192,7 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
     fileNodeMap.set(file.path, nodeId);
     nodes.push({
       id: nodeId,
-      label: path.basename(file.path),
+      label: basename(file.path),
       type: parsed?.fileNodeType === "doc" ? "doc" : "file",
       fileId: file.path,
       filePath: file.path,
@@ -193,7 +206,7 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
   // "filePath\0name" -> node id, for per-caller attribution
   const nodeIdByFileAndName = new Map<string, string>();
 
-  for (const file of files) {
+  for (const file of included) {
     const parsed = parsedFiles.get(file.path);
     if (!parsed) continue;
 
@@ -250,7 +263,6 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
         kind: "IMPORTS",
       });
     });
-
   }
 
   // CALLS edges, resolved by scope rather than by name alone.
@@ -277,7 +289,10 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
     edges.push({ id: uid("e"), source: sourceId, target: targetId, kind: "CALLS" });
   };
 
-  for (const file of files) {
+  const ambiguousSeen = new Set<string>();
+  const ambiguousCalls: AmbiguousCall[] = [];
+
+  for (const file of included) {
     const parsed = parsedFiles.get(file.path);
     if (!parsed) continue;
     const fileNodeId = fileNodeMap.get(file.path)!;
@@ -310,6 +325,12 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
       if (inImported.length) return inImported.map((c) => c.id);
 
       if (candidates.length === 1) return [candidates[0].id];
+
+      const key = `${file.path}\0${callee}`;
+      if (!ambiguousSeen.has(key)) {
+        ambiguousSeen.add(key);
+        ambiguousCalls.push({ file: file.path, callee, candidates: candidates.length });
+      }
       return [];
     };
 
@@ -336,7 +357,7 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
           (node) =>
             NON_FILE_NODE_TYPES.has(node.type) &&
             node.type !== "import" &&
-            node.filePath === file.path
+            node.filePath === file.path,
         )
         .map((node) => node.id);
       for (const callee of parsed.callees) {
@@ -371,5 +392,14 @@ export function buildGraph(files: { path: string; content: string }[]): GraphDat
     }
   });
 
-  return { nodes, edges, crossModuleEdges };
+  const report: IngestReport = {
+    totalFiles: files.length,
+    parsedFiles: included.length,
+    skippedFiles: skipped.length,
+    skipped,
+    tooLargeForAst,
+    ambiguousCalls,
+  };
+
+  return { graph: { nodes, edges, crossModuleEdges }, report };
 }

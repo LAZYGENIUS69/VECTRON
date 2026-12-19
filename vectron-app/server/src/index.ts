@@ -13,7 +13,7 @@ import Groq from "groq-sdk";
 import fetch from "node-fetch";
 import OpenAI from "openai";
 import Anthropic from "@anthropic-ai/sdk";
-import { buildGraph, GraphData } from "./graph-builder";
+import { buildGraphWithReport, type GraphData } from "@vectron/parser-core";
 import {
   createSession,
   GraphTooLargeError,
@@ -34,9 +34,9 @@ import {
 } from "./rate-limit";
 import { turnstileGuard } from "./turnstile";
 import { BlockedUrlError, createSafeFetch, validateLlmBaseUrl } from "./ssrf";
+import { isSupportedSourcePath } from "@vectron/parser-core";
 import {
   collectSourceFilesFromZipEntries,
-  ZipLimitError,
   type ZipCollectOptions,
   type ZipEntryLike,
 } from "./zip-safety";
@@ -51,11 +51,12 @@ app.set(
 logSecurityStartupWarnings();
 const PORT = process.env.PORT || 3001;
 
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_SOURCE_FILES = 2500;
-const MAX_TOTAL_SOURCE_BYTES = 25 * 1024 * 1024;
-const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const GITHUB_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+/** Legacy server-side ingest stays off unless explicitly enabled. */
+function serverIngestEnabled(): boolean {
+  return process.env.VECTRON_SERVER_INGEST === "1";
+}
 
 interface ProcessDefinition {
   name: string;
@@ -1351,7 +1352,6 @@ LEARNING PATH:
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_UPLOAD_BYTES },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype === "application/zip" || file.originalname.endsWith(".zip")) {
       cb(null, true);
@@ -1360,24 +1360,6 @@ const upload = multer({
     }
   },
 });
-
-function isIgnoredSourcePath(entryPath: string): boolean {
-  return /(node_modules|\.git|dist|build|\.next|coverage|vendor|target|__pycache__)\//.test(entryPath);
-}
-
-function isSupportedSourceFile(entryPath: string): boolean {
-  if (isIgnoredSourcePath(entryPath)) {
-    return false;
-  }
-
-  if (
-    /(^|\/)(package-lock\.json|package\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|Cargo\.lock)$/i.test(entryPath)
-  ) {
-    return false;
-  }
-
-  return /\.(js|jsx|ts|tsx|py|json|ya?ml|md)$/i.test(entryPath);
-}
 
 function normalizeRepoPath(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -1435,17 +1417,28 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
-function processSourceFiles(sourceFiles: SourceFile[]): { sessionId: string; graphData: GraphData } {
+function processSourceFiles(
+  sourceFiles: SourceFile[],
+): { sessionId: string; graphData: GraphData; warnings: string[] } {
   const files = new Map<string, string>();
   for (const file of sourceFiles) {
     files.set(file.path, file.content);
   }
 
-  const graphData = buildGraph(sourceFiles);
+  const { graph: graphData, report } = buildGraphWithReport(sourceFiles);
+  const warnings: string[] = [];
+  for (const file of report.tooLargeForAst) {
+    warnings.push(`Parsed imports only for ${file.path}: file is larger than the AST threshold.`);
+  }
+  if (report.skipped.length > 0) {
+    warnings.push(
+      `Skipped ${report.skipped.length} file(s) by classification (ignored_dir, binary, lockfile, minified, generated, vendored, unsupported_type).`,
+    );
+  }
   // createSession validates the per-session node/edge caps and throws
   // GraphTooLargeError before anything is stored.
   const session = createSession(graphData, files);
-  return { sessionId: session.id, graphData };
+  return { sessionId: session.id, graphData, warnings };
 }
 
 function envPositiveInt(name: string, fallback: number): number {
@@ -1455,13 +1448,10 @@ function envPositiveInt(name: string, fallback: number): number {
 
 function zipCollectOptions(): ZipCollectOptions {
   return {
-    maxFileBytes: MAX_FILE_BYTES,
-    maxSourceFiles: MAX_SOURCE_FILES,
-    maxTotalSourceBytes: MAX_TOTAL_SOURCE_BYTES,
     maxCompressionRatio: envPositiveInt("ZIP_MAX_COMPRESSION_RATIO", 200),
     maxUncompressedBytes: envPositiveInt("ZIP_MAX_UNCOMPRESSED_BYTES", 1024 * 1024 * 1024),
     budgetMs: envPositiveInt("ZIP_PARSE_BUDGET_MS", 30_000),
-    isSupported: isSupportedSourceFile,
+    isSupported: isSupportedSourcePath,
   };
 }
 
@@ -1478,13 +1468,13 @@ function collectSourceFilesFromZip(
   }
 
   const unsafePaths = result.skipped.filter((item) => item.reason === "unsafe_path").length;
-  const oversized = result.skipped.filter((item) => item.reason === "too_large").length;
+  const bombs = result.skipped.filter((item) => item.reason === "compression_ratio").length;
   const unreadable = result.skipped.filter((item) => item.reason === "unreadable").length;
-  const otherSkipped = result.skipped.length - unsafePaths - oversized - unreadable;
+  const otherSkipped = result.skipped.length - unsafePaths - bombs - unreadable;
 
   if (result.skipped.length > 0) {
     console.warn(
-      `[VECTRON] ZIP skipped entries: unsafePath=${unsafePaths}, oversized=${oversized}, ` +
+      `[VECTRON] ZIP skipped entries: unsafePath=${unsafePaths}, compressionRatio=${bombs}, ` +
         `unreadable=${unreadable}, unsupported=${otherSkipped}. Processing ${result.files.length} source file(s).`,
     );
   } else {
@@ -1513,24 +1503,8 @@ async function downloadGithubZip(owner: string, repo: string, tempZipPath: strin
         throw new Error(`GitHub ZIP download failed with status ${response.status}`);
       }
 
-      // Reject a too-large archive before buffering / writing it.
-      const contentLength = response.headers.get("content-length");
-      if (contentLength) {
-        const declaredSize = Number(contentLength);
-        if (Number.isFinite(declaredSize) && declaredSize > MAX_UPLOAD_BYTES) {
-          throw new CloneTooLargeError(
-            `Repository archive is larger than ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB. Try ZIP upload instead`,
-          );
-        }
-      }
-
       const arrayBuffer = await withTimeout(response.arrayBuffer(), GITHUB_DOWNLOAD_TIMEOUT_MS);
       const buffer = Buffer.from(arrayBuffer);
-      if (buffer.length > MAX_UPLOAD_BYTES) {
-        throw new CloneTooLargeError(
-          `Repository archive is larger than ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB. Try ZIP upload instead`,
-        );
-      }
       await fs.writeFile(tempZipPath, buffer);
       return;
     } catch (error) {
@@ -1556,47 +1530,6 @@ async function downloadGithubZip(owner: string, repo: string, tempZipPath: strin
   throw new CloneAccessError("Repository not found or is private");
 }
 
-async function collectSourceFilesFromDirectory(rootDir: string): Promise<SourceFile[]> {
-  const sourceFiles: SourceFile[] = [];
-  let totalSourceBytes = 0;
-
-  async function walk(currentDir: string): Promise<void> {
-    const entries = await fs.readdir(currentDir, { withFileTypes: true });
-
-    for (const entry of entries) {
-      const absolutePath = path.join(currentDir, entry.name);
-      const relativePath = normalizeRepoPath(path.relative(rootDir, absolutePath));
-
-      if (entry.isDirectory()) {
-        if (relativePath && isIgnoredSourcePath(`${relativePath}/`)) {
-          continue;
-        }
-        await walk(absolutePath);
-        continue;
-      }
-
-      if (!isSupportedSourceFile(relativePath)) continue;
-
-      const stats = await fs.stat(absolutePath);
-      if (stats.size > MAX_FILE_BYTES) {
-        throw new CloneTooLargeError("Repository too large, please use ZIP upload");
-      }
-
-      if (sourceFiles.length >= MAX_SOURCE_FILES || totalSourceBytes + stats.size > MAX_TOTAL_SOURCE_BYTES) {
-        throw new CloneTooLargeError("Repository too large, please use ZIP upload");
-      }
-
-      const content = await fs.readFile(absolutePath, "utf-8");
-      sourceFiles.push({ path: relativePath, content });
-      totalSourceBytes += stats.size;
-    }
-  }
-
-  await walk(rootDir);
-  console.log(`[VECTRON] Processing ${sourceFiles.length} cloned source file(s).`);
-  return sourceFiles;
-}
-
 async function cloneGithubRepository(
   githubUrl: string,
 ): Promise<{ sessionId: string; graphData: GraphData; warnings: string[] }> {
@@ -1616,13 +1549,16 @@ async function cloneGithubRepository(
     }
 
     const processed = processSourceFiles(sourceFiles);
-    return { ...processed, warnings };
+    return {
+      sessionId: processed.sessionId,
+      graphData: processed.graphData,
+      warnings: [...warnings, ...processed.warnings],
+    };
   } catch (error) {
     if (
       error instanceof CloneValidationError ||
       error instanceof CloneTimeoutError ||
       error instanceof CloneTooLargeError ||
-      error instanceof ZipLimitError ||
       error instanceof GraphTooLargeError
     ) {
       throw error;
@@ -1647,15 +1583,12 @@ async function cloneGithubRepository(
 }
 
 app.post("/api/upload", (req, res) => {
+  if (!serverIngestEnabled()) {
+    res.status(404).json({ error: "Server ingest is disabled. Ingest runs in the browser." });
+    return;
+  }
   upload.single("file")(req, res, (uploadError: unknown) => {
     if (uploadError instanceof multer.MulterError) {
-      if (uploadError.code === "LIMIT_FILE_SIZE") {
-        res.status(413).json({
-          error: `ZIP file is too large. Upload a file smaller than ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB.`,
-        });
-        return;
-      }
-
       res.status(400).json({ error: `Upload failed: ${uploadError.message}` });
       return;
     }
@@ -1681,10 +1614,15 @@ app.post("/api/upload", (req, res) => {
         return;
       }
 
-      const { sessionId, graphData } = processSourceFiles(sourceFiles);
-      res.json({ ...graphData, sessionId, ...(warnings.length > 0 ? { warnings } : {}) });
+      const processed = processSourceFiles(sourceFiles);
+      const allWarnings = [...warnings, ...processed.warnings];
+      res.json({
+        ...processed.graphData,
+        sessionId: processed.sessionId,
+        ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
+      });
     } catch (err: unknown) {
-      if (err instanceof CloneTooLargeError || err instanceof ZipLimitError || err instanceof GraphTooLargeError) {
+      if (err instanceof CloneTooLargeError || err instanceof GraphTooLargeError) {
         res.status(413).json({ error: err.message });
         return;
       }
@@ -1696,6 +1634,10 @@ app.post("/api/upload", (req, res) => {
 });
 
 app.post("/api/clone", async (req, res) => {
+  if (!serverIngestEnabled()) {
+    res.status(404).json({ error: "Server ingest is disabled. Ingest runs in the browser." });
+    return;
+  }
   const { githubUrl } = req.body as { githubUrl?: string };
 
   try {
@@ -1712,7 +1654,7 @@ app.post("/api/clone", async (req, res) => {
       return;
     }
 
-    if (error instanceof CloneTooLargeError || error instanceof ZipLimitError || error instanceof GraphTooLargeError) {
+    if (error instanceof CloneTooLargeError || error instanceof GraphTooLargeError) {
       res.status(413).json({ error: error.message });
       return;
     }
@@ -1730,13 +1672,6 @@ app.post("/api/clone", async (req, res) => {
 
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   if (err instanceof multer.MulterError) {
-    if (err.code === "LIMIT_FILE_SIZE") {
-      res.status(413).json({
-        error: `ZIP file is too large. Upload a file smaller than ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))}MB.`,
-      });
-      return;
-    }
-
     res.status(400).json({ error: `Upload failed: ${err.message}` });
     return;
   }

@@ -27,6 +27,10 @@ import type { GraphData } from "../src/types/graph";
 let server: Server;
 let base: string;
 
+// Legacy server ingest is opt-in (VECTRON_SERVER_INGEST=1); these tests
+// exercise that route, so enable it for this file's worker.
+process.env.VECTRON_SERVER_INGEST = "1";
+
 beforeAll(async () => {
   await new Promise<void>((resolve) => {
     server = app.listen(0, () => resolve());
@@ -147,18 +151,31 @@ describe("session expiry", () => {
   });
 });
 
-describe("size caps", () => {
-  it("an upload with more than 2,500 source files is rejected with 413 and stores nothing", async () => {
+describe("no size rejection", () => {
+  it("an upload with 3,000 files and one oversized file returns a graph plus warnings, never 413", async () => {
     const files: Record<string, string> = {};
-    for (let i = 0; i < 2501; i++) {
+    for (let i = 0; i < 3000; i++) {
       files[`file${i}.js`] = `export function f${i}() { return ${i}; }\n`;
     }
+    // >2 MB JS file on many short lines: above the 2 MB AST threshold (and not
+    // minified), so the import-only fallback runs.
+    const lineCount = Math.ceil((3 * 1024 * 1024) / 28) + 10;
+    const hugeLines = ["export function huge() { return 1; }"];
+    for (let i = 0; i < lineCount; i++) hugeLines.push(`export const v${i} = ${i};`);
+    files["src/huge.js"] = hugeLines.join("\n") + "\n";
+
     const res = await uploadZip(zipWithFiles(files));
-    expect(res.status).toBe(413);
-    const body = (await res.json()) as { sessionId?: unknown; error?: string };
-    expect(body.sessionId).toBeUndefined();
-    expect(typeof body.error).toBe("string");
-  });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      sessionId?: string;
+      nodes?: Array<{ type: string; filePath: string }>;
+      warnings?: string[];
+    };
+    expect(typeof body.sessionId).toBe("string");
+    expect(body.nodes?.filter((n) => n.type === "file").length).toBe(3001);
+    expect(Array.isArray(body.warnings)).toBe(true);
+    expect(body.warnings?.some((w) => w.includes("src/huge.js"))).toBe(true);
+  }, 60_000);
 
   it("createSession rejects a graph over the node cap without storing it", () => {
     const tooBig = {

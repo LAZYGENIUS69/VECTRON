@@ -3,7 +3,9 @@
  * (compression ratio, total uncompressed bytes, wall-clock budget).
  *
  * A bomb or slow archive aborts the read with a partial result plus a
- * warning. It never silently drops entries.
+ * warning. It never silently drops entries. File count and per-file size
+ * caps are gone (Phase A): large files reach the parser, which uses the
+ * import-only fallback, and every skipped entry is reported.
  */
 
 export interface ZipEntryLike {
@@ -28,9 +30,6 @@ export interface ZipSkip {
 }
 
 export interface ZipCollectOptions {
-  maxFileBytes: number;
-  maxSourceFiles: number;
-  maxTotalSourceBytes: number;
   maxCompressionRatio: number;
   maxUncompressedBytes: number;
   budgetMs: number;
@@ -43,13 +42,6 @@ export interface ZipCollectResult {
   skipped: ZipSkip[];
   warnings: string[];
   partial: boolean;
-}
-
-export class ZipLimitError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ZipLimitError";
-  }
 }
 
 /**
@@ -86,7 +78,6 @@ export function collectSourceFilesFromZipEntries(
   const files: SourceFile[] = [];
   const skipped: ZipSkip[] = [];
   const warnings: string[] = [];
-  let totalSourceBytes = 0;
   let totalUncompressedBytes = 0;
   let partial = false;
 
@@ -142,29 +133,9 @@ export function collectSourceFilesFromZipEntries(
       break;
     }
 
-    // Existing per-file/count budgets (removed in Phase A when ingest moves
-    // to the browser) are kept as hard errors for now.
-    if (files.length + skipped.filter((s) => s.reason === "too_large").length >= options.maxSourceFiles) {
-      throw new ZipLimitError(
-        `Repository has more than ${options.maxSourceFiles} source files. Try a smaller repository.`,
-      );
-    }
-
-    if (declaredSize > options.maxFileBytes) {
-      skipped.push({ path: entryPath, reason: "too_large", bytes: declaredSize });
-      continue;
-    }
-
-    if (totalSourceBytes + declaredSize > options.maxTotalSourceBytes) {
-      throw new ZipLimitError(
-        "Repository source files exceed the 25MB parser budget. Try a smaller repository.",
-      );
-    }
-
     try {
       const content = entry.getData().toString("utf-8");
       files.push({ path: entryPath, content });
-      totalSourceBytes += declaredSize;
       totalUncompressedBytes += declaredSize;
     } catch {
       skipped.push({ path: entryPath, reason: "unreadable" });

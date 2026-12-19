@@ -15,21 +15,25 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install client dependencies
+      - name: Install workspace dependencies
         run: npm ci --include=dev
-        working-directory: vectron-app/client
+        working-directory: vectron-app
 
-      - name: Install server dependencies
-        run: npm ci --include=dev
-        working-directory: vectron-app/server
+      - name: Build parser-core
+        run: npm run build -w @vectron/parser-core
+        working-directory: vectron-app
 
       - name: Build client
-        run: npm run build
-        working-directory: vectron-app/client
+        run: npm run build -w vectron-client
+        working-directory: vectron-app
 
       - name: Build server
-        run: npm run build
-        working-directory: vectron-app/server
+        run: npm run build -w vectron-server
+        working-directory: vectron-app
+
+      - name: Run parser-core tests
+        run: npx vitest run
+        working-directory: vectron-app/packages/parser-core
 
       - name: Run server tests
         run: npx vitest run
