@@ -11,8 +11,9 @@ import { lookupSession } from "./graph-store";
  *   zip proxy, LLM) and only when UPSTASH_REDIS_REST_URL / _TOKEN are set.
  *   Without those env vars the counters fall back to memory and a single
  *   warning is logged at startup.
- * - A fixed-window check costs at most 2 Redis commands: INCR + (EXPIRE on
- *   the first hit) or GET / INCRBY for token budgets.
+ * - A fixed-window increment costs one HTTP request and at most 2 Redis
+ *   commands: INCR + EXPIRE NX sent in one Upstash pipeline. Reads cost 1
+ *   command (GET).
  */
 
 const UPSTASH_TIMEOUT_MS = 2500;
@@ -31,6 +32,7 @@ export function redisCountersEnabled(): boolean {
 let warnedMissingRedis = false;
 let warnedRedisFailure = false;
 let warnedTurnstileOff = false;
+let warnedTurnstileSiteKey = false;
 let warnedTrustProxyOff = false;
 
 export function isTrustProxyOff(): boolean {
@@ -47,9 +49,19 @@ export function logSecurityStartupWarnings(): void {
         "Heavy-route counters use in-memory fallback only; limits are per server instance.",
     );
   }
-  if (!(process.env.TURNSTILE_SECRET_KEY ?? "").trim() && !warnedTurnstileOff) {
+  const hasTurnstileSecret = Boolean((process.env.TURNSTILE_SECRET_KEY ?? "").trim());
+  const hasTurnstileSiteKey = Boolean((process.env.VITE_TURNSTILE_SITE_KEY ?? "").trim());
+  if (!hasTurnstileSecret && !warnedTurnstileOff) {
     warnedTurnstileOff = true;
     console.warn("[Turnstile] TURNSTILE_SECRET_KEY is not set. Turnstile checks are disabled.");
+  }
+  if (hasTurnstileSecret && !hasTurnstileSiteKey && !warnedTurnstileSiteKey) {
+    warnedTurnstileSiteKey = true;
+    console.warn(
+      "[Turnstile] TURNSTILE_SECRET_KEY is set but VITE_TURNSTILE_SITE_KEY is not. " +
+        "The client sends no token, so guarded requests will fail with 403. Set both keys together " +
+        "and rebuild the client.",
+    );
   }
   if (isTrustProxyOff() && !warnedTrustProxyOff) {
     warnedTrustProxyOff = true;
@@ -97,6 +109,30 @@ export function sessionOrIpKey(req: Request): string {
 
 export function subjectForQuota(req: Request): string {
   return sessionOrIpKey(req);
+}
+
+/**
+ * True when the request carries a usable BYOK config (user's own API key).
+ * BYOK calls are paid by the user, so they do not use the server LLM token
+ * budget. Mirrors normalizeLLMConfig in index.ts: provider must be a known
+ * non-"auto" provider, apiKey must be set, and "custom" needs a model.
+ */
+export function isByokRequest(req: Request): boolean {
+  const body = req.body as { llmConfig?: unknown } | undefined;
+  const config = body?.llmConfig as
+    | { provider?: unknown; apiKey?: unknown; model?: unknown }
+    | null
+    | undefined;
+  if (!config || typeof config !== "object") return false;
+  const provider = typeof config.provider === "string" ? config.provider.trim().toLowerCase() : "";
+  const apiKey = typeof config.apiKey === "string" ? config.apiKey.trim() : "";
+  if (!apiKey) return false;
+  if (!["openai", "anthropic", "groq", "cerebras", "custom"].includes(provider)) return false;
+  if (provider === "custom") {
+    const model = typeof config.model === "string" ? config.model.trim() : "";
+    if (!model) return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +211,49 @@ async function upstash(
   }
 }
 
+interface PipelineReply {
+  result?: unknown[];
+  error?: string;
+}
+
+/**
+ * Send several commands in one Upstash HTTP request (/pipeline endpoint).
+ * The response is an array in command order; an item with an `error` field
+ * marks a failed command.
+ */
+async function upstashPipeline(
+  config: { url: string; token: string },
+  commands: Array<Array<string | number>>,
+): Promise<unknown[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), UPSTASH_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${config.url}/pipeline`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(commands),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Upstash HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as PipelineReply;
+    if (data.error) throw new Error(data.error);
+    if (!Array.isArray(data.result)) throw new Error("Upstash pipeline returned no results");
+    for (const item of data.result) {
+      if (item && typeof item === "object" && "error" in item) {
+        throw new Error(String((item as { error: unknown }).error));
+      }
+    }
+    return data.result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface WindowEntry {
   count: number;
   expiresAt: number;
@@ -214,8 +293,9 @@ function windowInfo(now: number, windowMs: number): { bucket: number; retryAfter
 }
 
 /**
- * Increment a fixed-window counter. Cost: 1 Redis command on hits after the
- * first, 2 on the first hit of a window (INCR + EXPIRE).
+ * Increment a fixed-window counter. Cost: 1 HTTP request, 2 Redis commands
+ * (INCR + EXPIRE NX in one pipeline). EXPIRE NX sets the TTL only when the
+ * key has none, so the window end does not move on later hits.
  */
 export async function consumeFixedWindow(
   scope: string,
@@ -230,10 +310,11 @@ export async function consumeFixedWindow(
 
   if (config) {
     try {
-      const count = Number(await upstash(config, ["INCR", key]));
-      if (count === 1) {
-        await upstash(config, ["EXPIRE", key, retryAfterSec]);
-      }
+      const results = await upstashPipeline(config, [
+        ["INCR", key],
+        ["EXPIRE", key, retryAfterSec, "NX"],
+      ]);
+      const count = Number(results[0]);
       return {
         allowed: count <= limit,
         count,
@@ -296,8 +377,8 @@ export async function readFixedWindow(
 }
 
 /**
- * Add to a fixed-window counter. Cost: 1 Redis command on later hits, 2 on
- * the first hit (INCRBY + EXPIRE).
+ * Add to a fixed-window counter. Cost: 1 HTTP request, 2 Redis commands
+ * (INCRBY + EXPIRE NX in one pipeline).
  */
 export async function addToFixedWindow(
   scope: string,
@@ -313,10 +394,11 @@ export async function addToFixedWindow(
 
   if (config) {
     try {
-      const total = Number(await upstash(config, ["INCRBY", key, safeAmount]));
-      if (total === safeAmount) {
-        await upstash(config, ["EXPIRE", key, retryAfterSec]);
-      }
+      const results = await upstashPipeline(config, [
+        ["INCRBY", key, safeAmount],
+        ["EXPIRE", key, retryAfterSec, "NX"],
+      ]);
+      const total = Number(results[0]);
       return { total, retryAfterSec, backend: "redis" };
     } catch (error) {
       if (!warnedRedisFailure) {
@@ -373,8 +455,15 @@ export function llmDailyTokenLimit(): number {
   return envLimit("LLM_DAILY_TOKEN_LIMIT", 200_000);
 }
 
-/** Check the per-session daily LLM token budget. 1 Redis command (GET). */
+/**
+ * Check the per-session daily LLM token budget. 1 Redis command (GET).
+ * BYOK requests (user's own API key) skip the server budget.
+ */
 export async function llmTokenBudget(req: Request, res: Response, next: NextFunction): Promise<void> {
+  if (isByokRequest(req)) {
+    next();
+    return;
+  }
   const limit = llmDailyTokenLimit();
   const subject = subjectForQuota(req);
   const { count, retryAfterSec } = await readFixedWindow("llm-tokens", subject, LLM_TOKEN_WINDOW_MS);
@@ -389,9 +478,10 @@ export async function llmTokenBudget(req: Request, res: Response, next: NextFunc
   next();
 }
 
-/** Record estimated LLM tokens used (prompt + completion chars / 4). 1-2 Redis commands. */
+/** Record estimated LLM tokens used (prompt + completion chars / 4). BYOK requests are not counted. */
 export async function recordLlmTokens(req: Request, inputChars: number, outputChars: number): Promise<void> {
   try {
+    if (isByokRequest(req)) return;
     const tokens = Math.ceil(Math.max(0, inputChars + outputChars) / 4);
     if (tokens === 0) return;
     await addToFixedWindow("llm-tokens", subjectForQuota(req), tokens, LLM_TOKEN_WINDOW_MS);
