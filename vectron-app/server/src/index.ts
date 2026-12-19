@@ -8,7 +8,6 @@ import path from "path";
 import cors from "cors";
 import multer from "multer";
 import AdmZip from "adm-zip";
-import rateLimit from "express-rate-limit";
 import Cerebras from "@cerebras/cerebras_cloud_sdk";
 import Groq from "groq-sdk";
 import fetch from "node-fetch";
@@ -23,9 +22,33 @@ import {
   touchSession,
 } from "./graph-store";
 import { startMCPServer } from "./mcp-server";
+import {
+  fileLimiter,
+  isTrustProxyOff,
+  llmLimiter,
+  llmTokenBudget,
+  logSecurityStartupWarnings,
+  publishQuota,
+  recordLlmTokens,
+  uploadCloneLimiter,
+} from "./rate-limit";
+import { turnstileGuard } from "./turnstile";
+import { BlockedUrlError, createSafeFetch, validateLlmBaseUrl } from "./ssrf";
+import {
+  collectSourceFilesFromZipEntries,
+  ZipLimitError,
+  type ZipCollectOptions,
+  type ZipEntryLike,
+} from "./zip-safety";
 
 const app = express();
 app.disable("x-powered-by");
+const trustProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? "1", 10);
+app.set(
+  "trust proxy",
+  isTrustProxyOff() ? false : Number.isFinite(trustProxyHops) && trustProxyHops >= 1 ? trustProxyHops : 1,
+);
+logSecurityStartupWarnings();
 const PORT = process.env.PORT || 3001;
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -299,8 +322,8 @@ export async function callLLM(
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Unknown error";
-      failures.push(`${provider.name}: ${message}`);
-      console.warn(`[LLM] ${provider.name} failed: ${message}`);
+      failures.push(`${provider.name}: ${err instanceof Error ? err.name : "Error"}`);
+      console.warn(`[LLM] ${provider.name} failed (${err instanceof Error ? err.name : "Error"})`);
       continue;
     }
   }
@@ -318,10 +341,17 @@ async function callLLMWithConfig(
   config: CustomLLMConfig,
   options: LLMCallOptions = {},
 ): Promise<LLMCallResult> {
+  // BYOK base URLs are kept, but only for allowlisted provider hosts that
+  // resolve to public IPs. The connection is pinned to the validated IP and
+  // redirects are re-checked on every hop (see ssrf.ts).
+  const baseUrl = validateLlmBaseUrl(config.provider, config.baseUrl);
+  const safeFetchForProvider = createSafeFetch(config.provider);
+
   if (config.provider === "openai" || config.provider === "custom") {
     const client = new OpenAI({
       apiKey: config.apiKey,
-      baseURL: config.baseUrl || "https://api.openai.com/v1",
+      baseURL: baseUrl.toString().replace(/\/$/, ""),
+      fetch: safeFetchForProvider,
     });
     const res = await client.chat.completions.create({
       model: config.model,
@@ -338,7 +368,7 @@ async function callLLMWithConfig(
   }
 
   if (config.provider === "anthropic") {
-    const client = new Anthropic({ apiKey: config.apiKey });
+    const client = new Anthropic({ apiKey: config.apiKey, fetch: safeFetchForProvider });
     const res = await client.messages.create({
       model: config.model,
       max_tokens: 1024,
@@ -353,7 +383,7 @@ async function callLLMWithConfig(
   }
 
   if (config.provider === "groq") {
-    const client = new Groq({ apiKey: config.apiKey });
+    const client = new Groq({ apiKey: config.apiKey, fetch: safeFetchForProvider });
     const res = await client.chat.completions.create({
       model: config.model,
       messages: [
@@ -369,7 +399,7 @@ async function callLLMWithConfig(
   }
 
   if (config.provider === "cerebras") {
-    const client = new Cerebras({ apiKey: config.apiKey });
+    const client = new Cerebras({ apiKey: config.apiKey, fetch: safeFetchForProvider });
     const res = await client.chat.completions.create({
       model: config.model,
       messages: [
@@ -790,81 +820,50 @@ function sendGraphResolutionError(
 }
 
 // ---------------------------------------------------------------------------
-// Rate limiting
+// CORS, limits and heavy-route guards
 // ---------------------------------------------------------------------------
-// `validate: false` disables express-rate-limit's trust-proxy validation:
-// this server runs behind Vercel/Railway and locally, where req.ip is the
-// only client identifier available, and the validation would otherwise
-// throw on the custom keyGenerator below.
-
-const uploadCloneLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000, // 10 minutes
-  limit: 5,
-  standardHeaders: "draft-7",
-  legacyHeaders: false,
-  validate: false,
-  message: { error: "Too many upload/clone requests. Try again in 10 minutes." },
-});
-
-const llmLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
-  limit: 30,
-  standardHeaders: "draft-7",
-  legacyHeaders: false,
-  validate: false,
-  keyGenerator: (req) =>
-    `${req.ip ?? "unknown"}:${getSessionIdFromRequest(req) ?? "no-session"}`,
-  message: { error: "Too many AI requests. Try again in a minute." },
-});
-
-const fileLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
-  limit: 60,
-  standardHeaders: "draft-7",
-  legacyHeaders: false,
-  validate: false,
-  keyGenerator: (req) =>
-    `${req.ip ?? "unknown"}:${getSessionIdFromRequest(req) ?? "no-session"}`,
-  message: { error: "Too many file requests. Try again in a minute." },
-});
-
-const railwayPublicDomain = process.env.RAILWAY_PUBLIC_DOMAIN;
-const defaultCorsOrigins = [
-  "http://localhost:5173",
-  "https://vectron-app.vercel.app",
-  railwayPublicDomain ? `https://${railwayPublicDomain}` : "",
-  railwayPublicDomain ? `http://${railwayPublicDomain}` : "",
-];
-const configuredCorsOrigins = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : [];
-const allowedOrigins = [...defaultCorsOrigins, ...configuredCorsOrigins]
-  .join(",")
+// CORS is an explicit allowlist: localhost dev + the production origin +
+// any CORS_ORIGIN entries. No wildcard and no *.vercel.app regex.
+const defaultCorsOrigins = ["http://localhost:5173", "https://vectron-app.vercel.app"];
+const configuredCorsOrigins = (process.env.CORS_ORIGIN ?? "")
   .split(",")
   .map((origin) => origin.trim())
-  .filter(Boolean);
-const isAllowedVercelOrigin = (origin: string) => /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin);
+  .filter((origin) => origin.length > 0 && origin !== "*");
+const allowedOrigins = new Set([...defaultCorsOrigins, ...configuredCorsOrigins]);
 
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes("*") || allowedOrigins.includes(origin) || isAllowedVercelOrigin(origin)) {
+      if (!origin || allowedOrigins.has(origin)) {
         callback(null, true);
         return;
       }
 
-      callback(new Error(`CORS origin not allowed: ${origin}`));
+      // No Access-Control-Allow-Origin header for unknown origins.
+      callback(null, false);
     },
   }),
 );
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ limit: "10mb", extended: true }));
 
-app.use("/api/upload", uploadCloneLimiter);
-app.use("/api/clone", uploadCloneLimiter);
-app.use("/api/query", llmLimiter);
-app.use("/api/node-summary", llmLimiter);
-app.use("/api/processes", llmLimiter);
-app.use("/api/report", llmLimiter);
-app.use("/api/agent-analysis", llmLimiter);
+const PUBLISH_ROUTES = ["/api/upload", "/api/clone"];
+const LLM_ROUTES = [
+  "/api/query",
+  "/api/node-summary",
+  "/api/processes",
+  "/api/report",
+  "/api/agent-analysis",
+];
+
+for (const route of PUBLISH_ROUTES) {
+  // In-memory burst limit -> Turnstile (when enabled) -> daily publish quota.
+  app.use(route, uploadCloneLimiter, turnstileGuard, publishQuota);
+}
+for (const route of LLM_ROUTES) {
+  // In-memory burst limit -> Turnstile (when enabled) -> daily token budget.
+  app.use(route, llmLimiter, turnstileGuard, llmTokenBudget);
+}
 app.use("/api/file", fileLimiter);
 
 app.get("/health", (_req, res) => {
@@ -872,8 +871,6 @@ app.get("/health", (_req, res) => {
 });
 
 app.post("/api/query", async (req, res) => {
-  console.log("Query received:", req.body.question);
-
   const { question, graphData: requestGraphData, llmConfig } = req.body as {
     question: string;
     graphData?: GraphData;
@@ -885,6 +882,9 @@ app.post("/api/query", async (req, res) => {
     res.status(400).json({ error: "Missing question" });
     return;
   }
+
+  // Never log request content: length only.
+  console.log(`[API] Query received (questionChars=${String(question).length})`);
 
   if ("error" in resolved) {
     sendGraphResolutionError(res, resolved.error);
@@ -933,9 +933,18 @@ You MUST respond with ONLY valid JSON, no markdown, no backticks:
         text = result.content;
         provider = result.provider;
       } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : "Unknown error";
+        if (err instanceof BlockedUrlError) {
+          res.status(400).json({
+            error: err.message,
+            explanation: err.message,
+            relevantNodes: [],
+            provider: formatProviderName(customConfig.provider),
+          });
+          return;
+        }
+        console.warn("[LLM] Custom provider call failed (%s)", err instanceof Error ? err.name : "Error");
         res.json({
-          explanation: `Your ${formatProviderName(customConfig.provider)} key returned an error: ${message}`,
+          explanation: `Your ${formatProviderName(customConfig.provider)} key returned an error. Check the key, model, and base URL.`,
           relevantNodes: [],
           provider: formatProviderName(customConfig.provider),
         });
@@ -947,6 +956,8 @@ You MUST respond with ONLY valid JSON, no markdown, no backticks:
       provider = result.provider;
     }
 
+    await recordLlmTokens(req, systemPrompt.length + userMessage.length, text.length);
+
     try {
       const jsonStr = text.replace(/```json\n?|```/g, "").trim();
       const parsed = JSON.parse(jsonStr);
@@ -956,7 +967,11 @@ You MUST respond with ONLY valid JSON, no markdown, no backticks:
         provider,
       });
     } catch (parseErr) {
-      console.error("[VECTRON] AI Parse error:", parseErr, "Raw text:", text);
+      console.error(
+        "[VECTRON] AI parse error (error=%s, responseChars=%d)",
+        parseErr instanceof Error ? parseErr.name : "Error",
+        text.length,
+      );
       res.json({
         explanation: "Could not analyze codebase response. Please try again.",
         relevantNodes: [],
@@ -964,7 +979,7 @@ You MUST respond with ONLY valid JSON, no markdown, no backticks:
       });
     }
   } catch (err: unknown) {
-    console.error("[LLM] Query error:", err);
+    console.error("[LLM] Query error (%s)", err instanceof Error ? err.name : "Error");
     const message = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ explanation: `Query failed: ${message}`, relevantNodes: [], provider: "Unknown" });
   }
@@ -1013,12 +1028,13 @@ OUTGOING CONNECTIONS (${outgoing.length}): ${outgoing.length > 0 ? outgoing.join
 
 Return exactly one sentence with no markdown and no bullets.`;
     const summary = await callLLM(systemPrompt, userMessage);
+    await recordLlmTokens(req, systemPrompt.length + userMessage.length, summary.content.length);
     const normalized = summary.content.replace(/\s+/g, " ").trim();
     const sentence = normalized.split(/(?<=[.!?])\s+/)[0] ?? normalized;
 
     res.json({ summary: sentence.trim() });
   } catch (err: unknown) {
-    console.error("[LLM] Node summary error:", err);
+    console.error("[LLM] Node summary error (%s)", err instanceof Error ? err.name : "Error");
     const message = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ error: `Node summary failed: ${message}`, summary: "" });
   }
@@ -1091,9 +1107,11 @@ Rules:
 - Never return empty processes array
 - Mermaid syntax must be valid graph TD format`;
 
-    const text = await callLLM(systemPrompt, `GRAPH DATA:\n${summary}`, {
+    const processesUserMessage = `GRAPH DATA:\n${summary}`;
+    const text = await callLLM(systemPrompt, processesUserMessage, {
       maxTokens: 4096,
     });
+    await recordLlmTokens(req, systemPrompt.length + processesUserMessage.length, text.content.length);
 
     try {
       const jsonStr = text.content.replace(/```json\n?|```/g, "").trim();
@@ -1109,12 +1127,16 @@ Rules:
       console.log("Processes detected:", finalProcesses.length);
       res.json({ processes: finalProcesses });
     } catch (parseErr) {
-      console.error("[VECTRON] Process Parse error:", parseErr, "Raw text:", text.content);
+      console.error(
+        "[VECTRON] Process parse error (error=%s, responseChars=%d)",
+        parseErr instanceof Error ? parseErr.name : "Error",
+        text.content.length,
+      );
       const fallbackProcesses = detectHeuristicProcesses(graphData, minimumSteps, focusNode);
       res.json({ processes: fallbackProcesses });
     }
   } catch (err: unknown) {
-    console.error("[LLM] Process detection error:", err);
+    console.error("[LLM] Process detection error (%s)", err instanceof Error ? err.name : "Error");
     try {
       const fallbackProcesses = detectHeuristicProcesses(graphData, minimumSteps, focusNode);
       if (fallbackProcesses.length > 0) {
@@ -1122,7 +1144,7 @@ Rules:
         return;
       }
     } catch (fallbackErr) {
-      console.error("[VECTRON] Heuristic process fallback failed:", fallbackErr);
+      console.error("[VECTRON] Heuristic process fallback failed (%s)", fallbackErr instanceof Error ? fallbackErr.name : "Error");
     }
     const message = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ error: `Process detection failed: ${message}`, processes: [] });
@@ -1182,17 +1204,15 @@ and in what order? Why?
 Only reference nodes that actually exist in the provided graph.
 Be specific, technical, and useful. Write like a senior engineer.`;
 
-    const text = await callLLM(
-      systemPrompt,
-      `GRAPH DATA:\n${summary}\n\nEXACT STATS:\n- Total files parsed: ${stats.totalFiles}\n- Total functions detected: ${stats.totalFunctions}\n- Most connected component: ${stats.mostConnectedComponent} (${stats.mostConnectedDegree} connections)\n- Deepest dependency chain: ${stats.deepestDependencyChain} (${stats.deepestDependencyDepth} hops)`,
-      {
-        primaryTemperature: 0.2,
-      },
-    );
+    const reportUserMessage = `GRAPH DATA:\n${summary}\n\nEXACT STATS:\n- Total files parsed: ${stats.totalFiles}\n- Total functions detected: ${stats.totalFunctions}\n- Most connected component: ${stats.mostConnectedComponent} (${stats.mostConnectedDegree} connections)\n- Deepest dependency chain: ${stats.deepestDependencyChain} (${stats.deepestDependencyDepth} hops)`;
+    const text = await callLLM(systemPrompt, reportUserMessage, {
+      primaryTemperature: 0.2,
+    });
+    await recordLlmTokens(req, systemPrompt.length + reportUserMessage.length, text.content.length);
 
     res.json({ report: text.content.trim() });
   } catch (err: unknown) {
-    console.error("Report generation error:", err);
+    console.error("Report generation error (%s)", err instanceof Error ? err.name : "Error");
     const message = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ error: `Report generation failed: ${message}`, report: "" });
   }
@@ -1299,6 +1319,16 @@ LEARNING PATH:
         callAgentWithFallback(qualityPrompt, graphSummary),
         callAgentWithFallback(onboardingPrompt, graphSummary),
       ]);
+    const agentInputChars =
+      (securityPrompt.length +
+        architecturePrompt.length +
+        performancePrompt.length +
+        qualityPrompt.length +
+        onboardingPrompt.length) +
+      graphSummary.length * 5;
+    const agentOutputChars =
+      security.length + architecture.length + performance.length + quality.length + onboarding.length;
+    await recordLlmTokens(req, agentInputChars, agentOutputChars);
 
     const payload: AgentAnalysisResponse = {
       agents: {
@@ -1313,7 +1343,7 @@ LEARNING PATH:
 
     res.json(payload);
   } catch (err: unknown) {
-    console.error("[multi-agent] Analysis error:", err);
+    console.error("[multi-agent] Analysis error (%s)", err instanceof Error ? err.name : "Error");
     const message = err instanceof Error ? err.message : "Unknown error";
     res.status(500).json({ error: `Agent analysis failed: ${message}` });
   }
@@ -1418,58 +1448,50 @@ function processSourceFiles(sourceFiles: SourceFile[]): { sessionId: string; gra
   return { sessionId: session.id, graphData };
 }
 
-function collectSourceFilesFromZip(zip: AdmZip): SourceFile[] {
-  const entries = zip.getEntries();
-  const sourceFiles: SourceFile[] = [];
-  let skippedOversized = 0;
-  let skippedUnreadable = 0;
-  let totalSourceBytes = 0;
+function envPositiveInt(name: string, fallback: number): number {
+  const parsed = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
-  for (const entry of entries) {
-    if (entry.isDirectory) continue;
+function zipCollectOptions(): ZipCollectOptions {
+  return {
+    maxFileBytes: MAX_FILE_BYTES,
+    maxSourceFiles: MAX_SOURCE_FILES,
+    maxTotalSourceBytes: MAX_TOTAL_SOURCE_BYTES,
+    maxCompressionRatio: envPositiveInt("ZIP_MAX_COMPRESSION_RATIO", 200),
+    maxUncompressedBytes: envPositiveInt("ZIP_MAX_UNCOMPRESSED_BYTES", 1024 * 1024 * 1024),
+    budgetMs: envPositiveInt("ZIP_PARSE_BUDGET_MS", 30_000),
+    isSupported: isSupportedSourceFile,
+  };
+}
 
-    const entryPath = normalizeRepoPath(entry.entryName);
-    if (!isSupportedSourceFile(entryPath)) continue;
+function collectSourceFilesFromZip(
+  zip: AdmZip,
+): { files: SourceFile[]; warnings: string[] } {
+  const result = collectSourceFilesFromZipEntries(
+    zip.getEntries() as unknown as ZipEntryLike[],
+    zipCollectOptions(),
+  );
 
-    // Reject oversize inputs outright instead of silently sampling a
-    // subset: a sampled graph would give a wrong blast radius.
-    if (sourceFiles.length + skippedOversized + skippedUnreadable >= MAX_SOURCE_FILES) {
-      throw new CloneTooLargeError(
-        `Repository has more than ${MAX_SOURCE_FILES} source files. Try a smaller repository.`,
-      );
-    }
-
-    if (entry.header.size > MAX_FILE_BYTES) {
-      skippedOversized++;
-      continue;
-    }
-
-    if (totalSourceBytes + entry.header.size > MAX_TOTAL_SOURCE_BYTES) {
-      throw new CloneTooLargeError(
-        "Repository source files exceed the 25MB parser budget. Try a smaller repository.",
-      );
-    }
-
-    try {
-      const content = entry.getData().toString("utf-8");
-      sourceFiles.push({ path: entryPath, content });
-      totalSourceBytes += entry.header.size;
-    } catch {
-      skippedUnreadable++;
-    }
+  for (const warning of result.warnings) {
+    console.warn(`[VECTRON] ZIP guard: ${warning}`);
   }
 
-  if (skippedOversized > 0 || skippedUnreadable > 0) {
+  const unsafePaths = result.skipped.filter((item) => item.reason === "unsafe_path").length;
+  const oversized = result.skipped.filter((item) => item.reason === "too_large").length;
+  const unreadable = result.skipped.filter((item) => item.reason === "unreadable").length;
+  const otherSkipped = result.skipped.length - unsafePaths - oversized - unreadable;
+
+  if (result.skipped.length > 0) {
     console.warn(
-      `[VECTRON] ZIP sampled: skipped ${skippedOversized} oversized file(s) ` +
-        `(>${MAX_FILE_BYTES / 1024}KB) and ${skippedUnreadable} unreadable file(s). ` +
-        `Processing ${sourceFiles.length} of eligible source files.`,
+      `[VECTRON] ZIP skipped entries: unsafePath=${unsafePaths}, oversized=${oversized}, ` +
+        `unreadable=${unreadable}, unsupported=${otherSkipped}. Processing ${result.files.length} source file(s).`,
     );
   } else {
-    console.log(`[VECTRON] Processing ${sourceFiles.length} source file(s).`);
+    console.log(`[VECTRON] Processing ${result.files.length} source file(s).`);
   }
 
-  return sourceFiles;
+  return { files: result.files, warnings: result.warnings };
 }
 
 async function downloadGithubZip(owner: string, repo: string, tempZipPath: string): Promise<void> {
@@ -1577,7 +1599,7 @@ async function collectSourceFilesFromDirectory(rootDir: string): Promise<SourceF
 
 async function cloneGithubRepository(
   githubUrl: string,
-): Promise<{ sessionId: string; graphData: GraphData }> {
+): Promise<{ sessionId: string; graphData: GraphData; warnings: string[] }> {
   const { owner, repo } = parseGitHubRepo(githubUrl);
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vectron-zip-"));
   const tempZipPath = path.join(tempDir, `${repo}.zip`);
@@ -1585,7 +1607,7 @@ async function cloneGithubRepository(
   try {
     await downloadGithubZip(owner, repo, tempZipPath);
     const zipBuffer = await fs.readFile(tempZipPath);
-    const sourceFiles = collectSourceFilesFromZip(new AdmZip(zipBuffer));
+    const { files: sourceFiles, warnings } = collectSourceFilesFromZip(new AdmZip(zipBuffer));
 
     if (sourceFiles.length === 0) {
       throw new CloneValidationError(
@@ -1593,12 +1615,14 @@ async function cloneGithubRepository(
       );
     }
 
-    return processSourceFiles(sourceFiles);
+    const processed = processSourceFiles(sourceFiles);
+    return { ...processed, warnings };
   } catch (error) {
     if (
       error instanceof CloneValidationError ||
       error instanceof CloneTimeoutError ||
       error instanceof CloneTooLargeError ||
+      error instanceof ZipLimitError ||
       error instanceof GraphTooLargeError
     ) {
       throw error;
@@ -1647,19 +1671,20 @@ app.post("/api/upload", (req, res) => {
     }
 
     try {
-      const sourceFiles = collectSourceFilesFromZip(new AdmZip(req.file.buffer));
+      const { files: sourceFiles, warnings } = collectSourceFilesFromZip(new AdmZip(req.file.buffer));
 
       if (sourceFiles.length === 0) {
         res.status(422).json({
           error: "No supported JS, TS, Python, JSON, YAML, or Markdown files found in the zip",
+          ...(warnings.length > 0 ? { warnings } : {}),
         });
         return;
       }
 
       const { sessionId, graphData } = processSourceFiles(sourceFiles);
-      res.json({ ...graphData, sessionId });
+      res.json({ ...graphData, sessionId, ...(warnings.length > 0 ? { warnings } : {}) });
     } catch (err: unknown) {
-      if (err instanceof CloneTooLargeError || err instanceof GraphTooLargeError) {
+      if (err instanceof CloneTooLargeError || err instanceof ZipLimitError || err instanceof GraphTooLargeError) {
         res.status(413).json({ error: err.message });
         return;
       }
@@ -1674,8 +1699,8 @@ app.post("/api/clone", async (req, res) => {
   const { githubUrl } = req.body as { githubUrl?: string };
 
   try {
-    const { sessionId, graphData } = await cloneGithubRepository(githubUrl ?? "");
-    res.json({ ...graphData, sessionId });
+    const { sessionId, graphData, warnings } = await cloneGithubRepository(githubUrl ?? "");
+    res.json({ ...graphData, sessionId, ...(warnings.length > 0 ? { warnings } : {}) });
   } catch (error) {
     if (error instanceof CloneValidationError) {
       res.status(400).json({ error: error.message });
@@ -1687,7 +1712,7 @@ app.post("/api/clone", async (req, res) => {
       return;
     }
 
-    if (error instanceof CloneTooLargeError || error instanceof GraphTooLargeError) {
+    if (error instanceof CloneTooLargeError || error instanceof ZipLimitError || error instanceof GraphTooLargeError) {
       res.status(413).json({ error: error.message });
       return;
     }

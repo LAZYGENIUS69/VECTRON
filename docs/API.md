@@ -1,6 +1,6 @@
 # VECTRON API Reference
 
-Base URL: https://vectron-production.up.railway.app
+Base URL: https://vectron-app.vercel.app
 
 ## POST /api/upload
 Upload a ZIP file for analysis.

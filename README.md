@@ -138,8 +138,8 @@ flowchart LR
     end
 
     subgraph Runtime[Runtime and Deployment]
-        R1[Railway]
-        R2[Nixpacks]
+        R1[Vercel]
+        R2[Vercel Functions]
         R3[Environment Variables]
         R4[Health Checks]
     end
@@ -315,7 +315,7 @@ CORS_ORIGIN=http://localhost:5173
 PORT=3001
 ```
 
-For Railway, add `FEATHERLESS_API_KEY`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `CORS_ORIGIN`, and `PORT` in the service environment variables.
+For Vercel, add `FEATHERLESS_API_KEY`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `CORS_ORIGIN`, and `PORT` in the project environment variables. Deployment is Vercel-only.
 
 ---
 
@@ -357,7 +357,7 @@ For Railway, add `FEATHERLESS_API_KEY`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `COR
 | AI Layer | Featherless.ai, Groq, Cerebras |
 | Process Diagrams | Mermaid |
 | MCP | `@modelcontextprotocol/sdk` |
-| Deployment | Railway, Nixpacks |
+| Deployment | Vercel |
 
 ---
 
