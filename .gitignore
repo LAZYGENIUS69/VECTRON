@@ -33,3 +33,18 @@ Desktop.ini
 
 # Coverage
 coverage/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Error logs / local dumps
+tsc-errors.txt
+typescript-errors.txt
+vite-dev.txt
+
+# Local tool data
+.codex/
+
+# Vercel local state
+.vercel/

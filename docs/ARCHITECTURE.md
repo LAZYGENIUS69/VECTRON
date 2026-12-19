@@ -266,7 +266,7 @@ flowchart TD
 | Babel parser for JS/TS | Mature support for modern JavaScript, TypeScript, JSX, and TSX syntax. |
 | Multi-provider AI layer | Keeps graph-aware reasoning available through Featherless.ai, Groq, and Cerebras. |
 | MCP SSE server | Lets external AI coding tools query the same graph context visible in the UI. |
-| Railway and Nixpacks | Keeps deployment lightweight while supporting client and server builds. |
+| Vercel | Hosts the SPA and the Express API (serverless function) in one project. |
 
 ---
 
@@ -289,6 +289,5 @@ vectron-app/
 |   |   |-- graph-store.ts    Current graph singleton
 |   |   `-- mcp-server.ts     MCP tools over SSE
 |   `-- package.json
-|-- nixpacks.toml             Railway build/start commands
 `-- package.json              App-level development and production scripts
 ```

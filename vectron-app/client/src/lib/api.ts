@@ -1,5 +1,6 @@
 import type { AgentAnalysisResponse, DetectedProcess, GraphData, LLMConfig } from '../types/graph';
 import { detectProcessesLocally, getLocalFileContent, parseZipLocally } from './local-parser';
+import { getTurnstileToken } from './turnstile';
 
 const BASE = '/api';
 const HEALTH_ENDPOINT = '/health';
@@ -40,6 +41,12 @@ function sessionHeaders(): Record<string, string> {
 
 function withSessionHeaders(headers: Record<string, string>): Record<string, string> {
     return { ...headers, ...sessionHeaders() };
+}
+
+/** Turnstile token for heavy routes, when Turnstile is configured. */
+async function turnstileHeaders(): Promise<Record<string, string>> {
+    const token = await getTurnstileToken();
+    return token ? { 'X-Turnstile-Token': token } : {};
 }
 
 async function isLocalBackendReachable(): Promise<boolean> {
@@ -123,7 +130,7 @@ function graphPayloadIsLarge(graphData: GraphData): boolean {
 export async function cloneGithubRepo(githubUrl: string): Promise<GraphData> {
     const res = await fetchFromApi(`${BASE}/clone`, {
         method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
+        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
         body: JSON.stringify({ githubUrl }),
     });
 
@@ -164,7 +171,7 @@ export async function detectProcesses(graphData: GraphData, focusNode?: string |
 
     const res = await fetchFromApi(`${BASE}/processes`, {
         method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
+        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
         body: JSON.stringify({ graphData, focusNode: focusNode || undefined }),
     });
 
@@ -188,7 +195,7 @@ export async function queryCodebase(
 ): Promise<{ explanation: string; relevantNodes: string[]; provider: string }> {
     const res = await fetchFromApi(`${BASE}/query`, {
         method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
+        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
         body: JSON.stringify({ graphData, question, llmConfig }),
     });
 
@@ -217,7 +224,7 @@ export async function fetchNodeSummary(
 ): Promise<string> {
     const res = await fetchFromApi(`${BASE}/node-summary`, {
         method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
+        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
         body: JSON.stringify({ graphData, nodeId, label, type }),
     });
 
@@ -235,7 +242,7 @@ export async function fetchNodeSummary(
 export async function generateReport(graphData: GraphData): Promise<string> {
     const res = await fetchFromApi(`${BASE}/report`, {
         method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
+        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
         body: JSON.stringify({ graphData }),
     });
 
@@ -250,7 +257,7 @@ export async function generateReport(graphData: GraphData): Promise<string> {
 export async function generateAgentAnalysis(graphData: GraphData): Promise<AgentAnalysisResponse> {
     const res = await fetchFromApi(`${BASE}/agent-analysis`, {
         method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json' }),
+        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
         body: JSON.stringify({ graphData }),
     });
 

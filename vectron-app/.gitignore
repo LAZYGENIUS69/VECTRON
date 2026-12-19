@@ -8,3 +8,7 @@ server/.env
 Thumbs.db
 *.tsbuildinfo
 uploads/
+
+# Python cache
+__pycache__/
+*.pyc

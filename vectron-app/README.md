@@ -52,6 +52,32 @@ CORS_ORIGIN=http://localhost:5173
 PORT=3001
 ```
 
+Optional security settings (Vercel-only deployment, no Railway):
+
+```env
+# Redis fixed-window counters for heavy routes. Without these, in-memory fallback is used.
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
+# Cloudflare Turnstile on publish and LLM routes. Without these, checks are disabled (local dev).
+# Set both keys together: the server key (TURNSTILE_SECRET_KEY) verifies tokens, and the
+# client key (VITE_TURNSTILE_SITE_KEY) is inlined when the client is built. If only the
+# server key is set, the browser sends no token and guarded requests fail with 403.
+# The server logs a startup warning when the server key is set without the client key.
+TURNSTILE_SECRET_KEY=
+VITE_TURNSTILE_SITE_KEY=
+# Comma-separated extra origins for CORS (localhost:5173 and the Vercel app are built in).
+CORS_ORIGIN=
+# Comma-separated extra hosts allowed as BYOK LLM base URLs.
+LLM_ALLOWED_HOSTS=
+# Quotas and limits.
+PUBLISH_DAILY_LIMIT=20
+LLM_DAILY_TOKEN_LIMIT=200000
+TRUST_PROXY_HOPS=1
+ZIP_MAX_COMPRESSION_RATIO=200
+ZIP_MAX_UNCOMPRESSED_BYTES=1073741824
+ZIP_PARSE_BUDGET_MS=30000
+```
+
 ---
 
 ## Application Flow
@@ -98,7 +124,6 @@ vectron-app/
 |   |   |-- graph-store.ts    In-memory graph state
 |   |   `-- mcp-server.ts     MCP SSE tools
 |   `-- package.json
-|-- nixpacks.toml             Railway build/start configuration
 `-- package.json              Workspace scripts
 ```
 
