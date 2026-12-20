@@ -6,7 +6,24 @@ export type EdgeKind = 'IMPORTS' | 'CALLS' | 'CONTAINS' | 'DEFINES' | 'EXTENDS' 
 export interface GraphNode {
     id: string;
     label: string;
-    type: 'file' | 'function' | 'class' | 'method' | 'import' | 'python_function' | 'python_class' | 'config' | 'doc';
+    type:
+        | 'file'
+        | 'function'
+        | 'class'
+        | 'method'
+        | 'import'
+        | 'python_function'
+        | 'python_class'
+        | 'java_class'
+        | 'java_interface'
+        | 'java_enum'
+        | 'java_method'
+        | 'kotlin_class'
+        | 'kotlin_fun'
+        | 'kotlin_object'
+        | 'android_component'
+        | 'config'
+        | 'doc';
     fileId: string;
     filePath: string;
     startLine?: number;

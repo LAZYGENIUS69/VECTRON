@@ -12,7 +12,7 @@
     "dev": "npm run build -w @vectron/parser-core && concurrently \"npm run dev -w vectron-server\" \"npm run dev -w vectron-client\"",
     "install:all": "npm install --include=dev",
     "build": "npm run build -w @vectron/parser-core && npm run build -w vectron-client && npm run build -w vectron-server",
-    "test": "npm run test -w @vectron/parser-core && npm run test -w vectron-server",
+    "test": "npm run test -w @vectron/parser-core && npm run test -w vectron-client && npm run test -w vectron-server",
     "start": "npm run start -w vectron-server"
   },
   "devDependencies": {

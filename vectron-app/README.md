@@ -192,12 +192,18 @@ sequenceDiagram
 | `npm run dev` | Start client and server development processes. |
 | `npm run install:all` | Install client and server dependencies. |
 | `npm run build` | Build client and server for production. |
+| `npm run test` | Run parser-core, client ingest and server tests. |
 | `npm run start` | Start the compiled server. |
 
 ---
 
 ## Notes
 
+- ZIP upload runs in the browser. zip.js streams the archive, a worker pool (`hardwareConcurrency - 1`, min 1, max 8) parses files in pass 1, and one worker resolves edges in pass 2. The graph and the "Index report" panel (skipped files, ambiguous calls) appear when pass 2 ends. The page keeps the ZIP File handle and reads source code again on demand.
+- Index report `projectId` = sha256 of sorted (path, crc32, size) rows from the ZIP central directory.
+- GitHub URL mode still uses the server route until PR A3.
+- Legacy server ingest (`/api/upload`, `/api/clone`) returns 404 unless `VECTRON_SERVER_INGEST=1`.
+- 50k-file benchmark: `npm run bench:50k -w @vectron/parser-core`.
 - The graph is stored in memory for fast single-session analysis.
 - Sigma.js handles interactive graph rendering in the browser.
 - MCP tools expose the loaded graph to AI coding assistants.

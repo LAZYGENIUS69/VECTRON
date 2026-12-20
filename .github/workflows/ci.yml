@@ -35,6 +35,10 @@ jobs:
         run: npx vitest run
         working-directory: vectron-app/packages/parser-core
 
+      - name: Run client ingest tests
+        run: npx vitest run
+        working-directory: vectron-app/client
+
       - name: Run server tests
         run: npx vitest run
         working-directory: vectron-app/server
