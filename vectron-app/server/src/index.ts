@@ -871,6 +871,79 @@ app.get("/health", (_req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
+// Streaming GitHub ZIP proxy for local dev (Vercel uses api/gh-zip.ts).
+const GITHUB_ZIP_MAX_BYTES = 150 * 1024 * 1024;
+const GITHUB_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
+
+function isValidGithubName(value: string): boolean {
+  return GITHUB_NAME_PATTERN.test(value) && value !== "." && value !== "..";
+}
+
+app.get("/api/gh-zip", async (req, res) => {
+  const owner = String(req.query.owner ?? "").trim();
+  const repo = String(req.query.repo ?? "").trim();
+  if (!isValidGithubName(owner) || !isValidGithubName(repo)) {
+    res.status(400).json({ error: "Enter a public GitHub repository URL, like https://github.com/facebook/react." });
+    return;
+  }
+
+  try {
+    const upstream = await fetch(`https://github.com/${owner}/${repo}/archive/HEAD.zip`, {
+      headers: { "User-Agent": "VECTRON", Accept: "application/zip" },
+      redirect: "follow",
+      timeout: 60_000,
+    });
+
+    if (!upstream.ok || !upstream.body) {
+      if (upstream.status === 404 || upstream.status === 403 || upstream.status === 401) {
+        res.status(404).json({ error: "Repository not found. Check that it exists and is public." });
+        return;
+      }
+      res.status(502).json({ error: "GitHub could not return this repository. Try again." });
+      return;
+    }
+
+    const body = upstream.body as unknown as import("stream").Readable;
+
+    const contentType = upstream.headers.get("content-type") ?? "";
+    if (!contentType.includes("zip")) {
+      body.destroy();
+      res.status(502).json({ error: "GitHub did not return a ZIP archive for this repository." });
+      return;
+    }
+
+    const declaredLength = Number(upstream.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declaredLength) && declaredLength > GITHUB_ZIP_MAX_BYTES) {
+      body.destroy();
+      res.status(413).json({ error: "Repository archive is too large (limit 150 MB)." });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    let total = 0;
+    body.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > GITHUB_ZIP_MAX_BYTES) {
+        body.destroy();
+        res.destroy();
+      }
+    });
+    body.on("error", () => res.destroy());
+    res.on("close", () => body.destroy());
+    body.pipe(res);
+  } catch {
+    if (!res.headersSent) {
+      res.status(502).json({ error: "Could not reach GitHub. Try again." });
+    } else {
+      res.destroy();
+    }
+  }
+});
+
 app.post("/api/query", async (req, res) => {
   const { question, graphData: requestGraphData, llmConfig } = req.body as {
     question: string;

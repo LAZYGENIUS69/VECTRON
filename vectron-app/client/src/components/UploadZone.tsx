@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { cloneGithubRepo, uploadZip } from '../lib/api';
+import { uploadZip } from '../lib/api';
+import { downloadGithubZip } from '../lib/github-zip';
 import type { GraphData } from '../types/graph';
 import type { IngestProgress, IngestReport } from '../lib/ingest/protocol';
 
@@ -9,12 +10,6 @@ interface UploadZoneProps {
 
 type UploadMode = 'zip' | 'github';
 type LoadingMode = 'zip' | 'github' | null;
-
-const GITHUB_LOADING_STEPS = [
-    'Cloning repository...',
-    'Parsing files...',
-    'Building graph...',
-] as const;
 
 const EXAMPLE_REPOS = [
     'facebook/react',
@@ -105,7 +100,6 @@ export default function UploadZone({ onGraph }: UploadZoneProps) {
     const [mode, setMode] = useState<UploadMode>('zip');
     const [dragging, setDragging] = useState(false);
     const [loadingMode, setLoadingMode] = useState<LoadingMode>(null);
-    const [loadingStepIndex, setLoadingStepIndex] = useState(0);
     const [githubUrl, setGithubUrl] = useState('');
     const [error, setError] = useState<string | null>(null);
     const [progress, setProgress] = useState<IngestProgress | null>(null);
@@ -114,39 +108,13 @@ export default function UploadZone({ onGraph }: UploadZoneProps) {
     const isLoading = loadingMode !== null;
     const canAnalyzeGithub = githubUrl.trim().length > 0 && !isLoading;
 
-    useEffect(() => {
-        if (loadingMode !== 'github') {
-            setLoadingStepIndex(0);
-            return;
-        }
-
-        const interval = window.setInterval(() => {
-            setLoadingStepIndex((current) => {
-                if (current >= GITHUB_LOADING_STEPS.length - 1) {
-                    return current;
-                }
-                return current + 1;
-            });
-        }, 1100);
-
-        return () => window.clearInterval(interval);
-    }, [loadingMode]);
-
     useEffect(() => () => abortRef.current?.abort(), []);
 
-    const handleFile = useCallback(async (file: File) => {
-        if (!file.name.endsWith('.zip')) {
-            setError('Please upload a .zip file.');
-            return;
-        }
-
-        setError(null);
+    const runIngest = useCallback(async (file: File, controller: AbortController) => {
+        setMode('zip');
         setLoadingMode('zip');
         setProgress({ phase: 'reading', filesDone: 0, filesTotal: 0, bytes: 0 });
         setPartialFiles([]);
-
-        const controller = new AbortController();
-        abortRef.current = controller;
 
         try {
             const result = await uploadZip(file, {
@@ -169,26 +137,50 @@ export default function UploadZone({ onGraph }: UploadZoneProps) {
         }
     }, [onGraph]);
 
+    const handleFile = useCallback(async (file: File) => {
+        if (!file.name.endsWith('.zip')) {
+            setError('Please upload a .zip file.');
+            return;
+        }
+
+        setError(null);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        await runIngest(file, controller);
+    }, [runIngest]);
+
     const handleCancel = useCallback(() => {
         abortRef.current?.abort();
     }, []);
 
     const handleGithubAnalyze = useCallback(async () => {
         setError(null);
-        setLoadingStepIndex(0);
         setLoadingMode('github');
+        setProgress({ phase: 'reading', filesDone: 0, filesTotal: 0, bytes: 0 });
+        setPartialFiles([]);
+
+        const controller = new AbortController();
+        abortRef.current = controller;
 
         try {
-            const graph = await cloneGithubRepo(githubUrl.trim());
-            onGraph(graph);
+            const file = await downloadGithubZip(githubUrl, {
+                signal: controller.signal,
+                onProgress: (bytes) => setProgress({ phase: 'reading', filesDone: 0, filesTotal: 0, bytes }),
+            });
+            await runIngest(file, controller);
         } catch (e) {
-            setError(e instanceof Error ? e.message : 'Repository analysis failed');
-        } finally {
+            abortRef.current = null;
             setLoadingMode(null);
+            setProgress(null);
+            setPartialFiles([]);
+            if (controller.signal.aborted) {
+                setError('Ingest canceled.');
+            } else {
+                setError(e instanceof Error ? e.message : 'Repository analysis failed');
+            }
         }
-    }, [githubUrl, onGraph]);
+    }, [githubUrl, runIngest]);
 
-    const currentGithubStep = GITHUB_LOADING_STEPS[loadingStepIndex];
     const percent = progress && progress.filesTotal > 0
         ? Math.min(100, Math.round((progress.filesDone / progress.filesTotal) * 100))
         : 0;
@@ -313,11 +305,11 @@ export default function UploadZone({ onGraph }: UploadZoneProps) {
                         </div>
 
                         <div className="upload-title">
-                            {loadingMode === 'github' ? currentGithubStep : 'Analyze GitHub Repository'}
+                            {loadingMode === 'github' ? 'Downloading repository...' : 'Analyze GitHub Repository'}
                         </div>
                         <div className="upload-sub">
                             {loadingMode === 'github'
-                                ? 'Fetching the latest commit snapshot directly from GitHub'
+                                ? `Fetching the latest snapshot from GitHub${progress && progress.bytes > 0 ? ` (${mb} MB)` : ''}`
                                 : 'Paste a public GitHub repository URL to analyze it instantly'}
                         </div>
 
@@ -339,12 +331,22 @@ export default function UploadZone({ onGraph }: UploadZoneProps) {
                             {loadingMode === 'github' ? (
                                 <>
                                     <span className="spinner" />
-                                    {currentGithubStep}
+                                    Downloading...
                                 </>
                             ) : (
                                 'ANALYZE REPOSITORY ->'
                             )}
                         </button>
+
+                        {loadingMode === 'github' && (
+                            <button
+                                type="button"
+                                className="upload-cancel-btn"
+                                onClick={handleCancel}
+                            >
+                                Cancel
+                            </button>
+                        )}
 
                         <div className="upload-examples">
                             <span className="upload-examples-label">Try these:</span>

@@ -128,24 +128,6 @@ export async function uploadZip(file: File, callbacks: UploadZipCallbacks = {}):
     return ingestZip(file, callbacks);
 }
 
-export async function cloneGithubRepo(githubUrl: string): Promise<GraphData> {
-    const res = await fetchFromApi(`${BASE}/clone`, {
-        method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
-        body: JSON.stringify({ githubUrl }),
-    });
-
-    if (!res.ok) {
-        throw await buildApiError(res);
-    }
-
-    const body = (await res.json()) as GraphData & { sessionId?: string };
-    if (typeof body.sessionId === 'string' && body.sessionId) {
-        setSessionId(body.sessionId);
-    }
-    return body;
-}
-
 /** Fetch source code of a specific file from the server cache. */
 export async function fetchFile(filePath: string): Promise<string> {
     const localContent = await readLocalFileContent(filePath);
