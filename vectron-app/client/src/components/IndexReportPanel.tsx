@@ -21,6 +21,12 @@ function formatBytes(bytes: number): string {
     return `${bytes} B`;
 }
 
+function formatMs(ms: number | undefined): string {
+    if (ms === undefined) return '--';
+    if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+    return `${Math.round(ms)} ms`;
+}
+
 export default function IndexReportPanel({ report, onClose }: { report: IngestReport; onClose: () => void }) {
     const [tab, setTab] = useState<ReportTab>('skipped');
 
@@ -51,6 +57,12 @@ export default function IndexReportPanel({ report, onClose }: { report: IngestRe
                 <span>{report.parsedFiles} parsed</span>
                 <span>{report.skippedFiles} skipped</span>
                 <span>{report.ambiguousCalls.length} ambiguous calls</span>
+            </div>
+
+            <div className="index-report-stats" aria-label="Phase timings">
+                <span>Parse {formatMs(report.timings?.parseMs)}</span>
+                <span>Resolve {formatMs(report.timings?.resolveMs)}</span>
+                <span>Layout {formatMs(report.timings?.layoutMs)}</span>
             </div>
 
             <div className="index-report-tabs" role="tablist">

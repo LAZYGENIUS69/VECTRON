@@ -79,6 +79,7 @@ export async function computeProjectId(
  * is kept so file content is read from the archive again when needed.
  */
 export async function ingestZip(file: File, options: IngestOptions = {}): Promise<IngestResult> {
+  const parseStartedAt = performance.now();
   const { signal, onProgress, onFiles } = options;
   const workerCount = Math.min(8, Math.max(1, options.maxWorkers ?? defaultWorkerCount()));
   const filesPerMessage = Math.max(1, options.filesPerMessage ?? FILES_PER_MESSAGE);
@@ -196,6 +197,7 @@ export async function ingestZip(file: File, options: IngestOptions = {}): Promis
 
     await Promise.all(Array.from({ length: workerCount }, runLoop));
     throwIfAborted();
+    const parseMs = Math.round(performance.now() - parseStartedAt);
 
     emit('resolving', filesDone, filesTotal, bytes, true);
 
@@ -206,7 +208,9 @@ export async function ingestZip(file: File, options: IngestOptions = {}): Promis
       totalFiles: filesTotal,
     };
 
+    const resolveStartedAt = performance.now();
     const { graph, report } = await pool.resolve(input);
+    const resolveMs = Math.round(performance.now() - resolveStartedAt);
     throwIfAborted();
 
     registerLocalArchive(file, entryNameByPath);
@@ -222,6 +226,7 @@ export async function ingestZip(file: File, options: IngestOptions = {}): Promis
         skipped: report.skipped,
         tooLargeForAst: report.tooLargeForAst,
         ambiguousCalls: report.ambiguousCalls,
+        timings: { parseMs, resolveMs },
       },
     };
   } finally {

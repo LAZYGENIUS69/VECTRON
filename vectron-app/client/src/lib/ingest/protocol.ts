@@ -27,6 +27,13 @@ export interface IngestProgress {
   bytes: number;
 }
 
+/** Wall-clock time per ingest phase. Layout time is added after layout ends. */
+export interface IngestTimings {
+  parseMs: number;
+  resolveMs: number;
+  layoutMs?: number;
+}
+
 /** Index report shown after ingest. Builds on the parser report. */
 export interface IngestReport {
   /** sha256 of sorted (path, crc32, size) from the zip central directory. */
@@ -37,6 +44,7 @@ export interface IngestReport {
   skipped: SkippedFile[];
   tooLargeForAst: { path: string; bytes: number }[];
   ambiguousCalls: AmbiguousCall[];
+  timings?: IngestTimings;
 }
 
 export interface IngestResult {

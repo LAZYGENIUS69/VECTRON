@@ -15,7 +15,7 @@
  *  - Depth-graded blast overlay with per-hop color ramp
  */
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import Graph from 'graphology';
 import Sigma from 'sigma';
 import FA2Layout from 'graphology-layout-forceatlas2/worker';
@@ -23,6 +23,7 @@ import forceAtlas2 from 'graphology-layout-forceatlas2';
 import noverlap from 'graphology-layout-noverlap';
 import EdgeCurveProgram from '@sigma/edge-curve';
 import type { GraphData } from '../types/graph';
+import { createSeededRandom, graphSeed, isTestOrFixturePath } from '../lib/graph-layers';
 
 /* ═══════════════════════════════════════════════════════════════════
    VISUAL ENCODING TABLES
@@ -85,6 +86,9 @@ const BALANCED_RADIUS = 330;
 const ISOLATED_RADIUS = 120;
 const MAX_EDGE_LENGTH = 280;
 const MIN_NODE_GAP = 18;
+const CONVERGENCE_SAMPLE_MS = 250;
+const CONVERGENCE_EPSILON = 4;
+const CONVERGENCE_K = 16;
 
 /* ═══════════════════════════════════════════════════════════════════
    UTILITY FUNCTIONS
@@ -174,16 +178,47 @@ function computeNodeMass(kind: string, totalNodes: number): number {
   return (base[kind] ?? base._fallback) * (kind === 'import' ? 1 : scale);
 }
 
-function gentlyShapeGraph(graph: Graph, strength = 0.12) {
-  const nodeIds = graph.nodes();
+function buildSubgraph(source: Graph, includeNode: (nodeId: string) => boolean): Graph {
+  const sub = new Graph();
+  source.forEachNode((nodeId, attrs) => {
+    if (!includeNode(nodeId)) return;
+    sub.addNode(nodeId, {
+      x: attrs.x as number,
+      y: attrs.y as number,
+      size: attrs.size as number,
+      mass: attrs.mass as number,
+    });
+  });
+  source.forEachEdge((_edgeId, _attrs, sourceId, targetId) => {
+    if (sub.hasNode(sourceId) && sub.hasNode(targetId)) {
+      sub.addEdge(sourceId, targetId, { weight: 1 });
+    }
+  });
+  return sub;
+}
+
+function copyPositions(from: Graph, to: Graph): void {
+  from.forEachNode((nodeId, attrs) => {
+    if (!to.hasNode(nodeId)) return;
+    to.setNodeAttribute(nodeId, 'x', attrs.x as number);
+    to.setNodeAttribute(nodeId, 'y', attrs.y as number);
+  });
+}
+
+function gentlyShapeGraph(graph: Graph, strength = 0.12, includeNode?: (nodeId: string) => boolean) {
+  const nodeIds = includeNode ? graph.nodes().filter(includeNode) : graph.nodes();
   if (nodeIds.length === 0) return;
+  const degreeOf = (nodeId: string) => {
+    if (!includeNode) return graph.degree(nodeId);
+    return graph.neighbors(nodeId).filter(includeNode).length;
+  };
 
   let weightedX = 0;
   let weightedY = 0;
   let totalWeight = 0;
   nodeIds.forEach((nodeId) => {
     const attrs = graph.getNodeAttributes(nodeId);
-    const degree = graph.degree(nodeId);
+    const degree = degreeOf(nodeId);
     const weight = degree > 0 ? Math.min(8, degree) : 0.35;
     weightedX += (attrs.x as number) * weight;
     weightedY += (attrs.y as number) * weight;
@@ -192,13 +227,13 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12) {
 
   const centerX = weightedX / Math.max(1, totalWeight);
   const centerY = weightedY / Math.max(1, totalWeight);
-  const isolated = nodeIds.filter((nodeId) => graph.degree(nodeId) === 0);
+  const isolated = nodeIds.filter((nodeId) => degreeOf(nodeId) === 0);
   const isolatedIndex = new Map(isolated.map((nodeId, index) => [nodeId, index]));
   const phi = Math.PI * (3 - Math.sqrt(5));
 
   nodeIds.forEach((nodeId) => {
     const attrs = graph.getNodeAttributes(nodeId);
-    const degree = graph.degree(nodeId);
+    const degree = degreeOf(nodeId);
     const x = attrs.x as number;
     const y = attrs.y as number;
     const dx = x - centerX;
@@ -226,6 +261,7 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12) {
   });
 
   graph.forEachEdge((edgeId, attrs, source, target) => {
+    if (includeNode && (!includeNode(source) || !includeNode(target))) return;
     const sourceAttrs = graph.getNodeAttributes(source);
     const targetAttrs = graph.getNodeAttributes(target);
     const sx = sourceAttrs.x as number;
@@ -239,11 +275,11 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12) {
 
     const excess = (length - MAX_EDGE_LENGTH) / length;
     const move = excess * strength * 0.35;
-    if (graph.degree(source) > 0) {
+    if (degreeOf(source) > 0) {
       graph.setNodeAttribute(source, 'x', sx + dx * move);
       graph.setNodeAttribute(source, 'y', sy + dy * move);
     }
-    if (graph.degree(target) > 0) {
+    if (degreeOf(target) > 0) {
       graph.setNodeAttribute(target, 'x', tx - dx * move);
       graph.setNodeAttribute(target, 'y', ty - dy * move);
     }
@@ -251,14 +287,14 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12) {
 
   for (let i = 0; i < nodeIds.length; i++) {
     const a = nodeIds[i];
-    if (graph.degree(a) === 0) continue;
+    if (degreeOf(a) === 0) continue;
     const aAttrs = graph.getNodeAttributes(a);
     const ax = aAttrs.x as number;
     const ay = aAttrs.y as number;
 
     for (let j = i + 1; j < nodeIds.length; j++) {
       const b = nodeIds[j];
-      if (graph.degree(b) === 0) continue;
+      if (degreeOf(b) === 0) continue;
       const bAttrs = graph.getNodeAttributes(b);
       const bx = bAttrs.x as number;
       const by = bAttrs.y as number;
@@ -303,10 +339,11 @@ interface Props {
   allowInvalidContainer?: boolean;
   renderEdgeLabels?: boolean;
   enableEdgeEvents?: boolean;
+  onLayoutTiming?: (layoutMs: number) => void;
 }
 
 export default function GraphView2D({
-  data, vectronMode, fileViewMode, blastIds, depthMap, selectedId, focusedFileId, onNodeClick, onFileView, nodeFilters, edgeFilters, queryIds, interactive = true, showControls = true, showLegend = true, showStats = true, hideEdgesOnMove = true, allowInvalidContainer = false, renderEdgeLabels = false, enableEdgeEvents = false,
+  data, vectronMode, fileViewMode, blastIds, depthMap, selectedId, focusedFileId, onNodeClick, onFileView, nodeFilters, edgeFilters, queryIds, interactive = true, showControls = true, showLegend = true, showStats = true, hideEdgesOnMove = true, allowInvalidContainer = false, renderEdgeLabels = false, enableEdgeEvents = false, onLayoutTiming,
 }: Props) {
 
   /* ─── refs ─────────────────────────────────────────────────────── */
@@ -318,6 +355,14 @@ export default function GraphView2D({
   const polishFrameRef = useRef<number | null>(null);
   const layoutStartedAtRef = useRef<number | null>(null);
   const remainingDurationRef = useRef(0);
+  const convergenceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const layoutElapsedRef = useRef(0);
+  const layoutGraphRef = useRef<Graph | null>(null);
+  const lastSampleRef = useRef<Map<string, { x: number; y: number }> | null>(null);
+  const lowSamplesRef = useRef(0);
+  const restartLayoutRef = useRef<((includeTests: boolean) => void) | null>(null);
+  const showTestsRef = useRef(false);
+  const onLayoutTimingRef = useRef(onLayoutTiming);
 
   // Prop mirrors for closure-safe reducer access
   const vModeRef  = useRef(vectronMode);
@@ -342,10 +387,16 @@ export default function GraphView2D({
   useEffect(() => { fileViewRef.current = onFileView; }, [onFileView]);
   useEffect(() => { nFilterRef.current = nodeFilters; }, [nodeFilters]);
   useEffect(() => { eFilterRef.current = edgeFilters; }, [edgeFilters]);
-  useEffect(() => { queryRef.current = queryIds;     }, [queryIds]);
+    useEffect(() => { queryRef.current   = queryIds;     }, [queryIds]);
+  useEffect(() => { onLayoutTimingRef.current = onLayoutTiming; }, [onLayoutTiming]);
 
   const [computing, setComputing] = useState(false);
   const [layoutPaused, setLayoutPaused] = useState(false);
+  const [showTests, setShowTests] = useState(false);
+  const testNodeCount = useMemo(
+    () => data.nodes.filter((node) => isTestOrFixturePath(node.filePath || '')).length,
+    [data],
+  );
 
   /* ─── lifecycle ────────────────────────────────────────────────── */
 
@@ -356,10 +407,19 @@ export default function GraphView2D({
       cancelAnimationFrame(polishFrameRef.current);
       polishFrameRef.current = null;
     }
+    if (convergenceTimerRef.current) {
+      clearInterval(convergenceTimerRef.current);
+      convergenceTimerRef.current = null;
+    }
     layoutRef.current?.kill();
     layoutRef.current = null;
     layoutStartedAtRef.current = null;
     remainingDurationRef.current = 0;
+    layoutElapsedRef.current = 0;
+    layoutGraphRef.current = null;
+    lastSampleRef.current = null;
+    lowSamplesRef.current = 0;
+    restartLayoutRef.current = null;
     sigmaRef.current?.kill();
     sigmaRef.current = null;
     graphRef.current = null;
@@ -414,18 +474,36 @@ export default function GraphView2D({
     const sigma = sigmaRef.current;
     if (!layout || !graph || !sigma) return;
 
+    if (layoutStartedAtRef.current !== null) {
+      layoutElapsedRef.current += Date.now() - layoutStartedAtRef.current;
+      layoutStartedAtRef.current = null;
+    }
     timerRef.current && clearTimeout(timerRef.current);
     timerRef.current = null;
-    layout.stop();
+    if (convergenceTimerRef.current) {
+      clearInterval(convergenceTimerRef.current);
+      convergenceTimerRef.current = null;
+    }
+    restartLayoutRef.current = null;
     layoutRef.current = null;
-    layoutStartedAtRef.current = null;
+    layoutGraphRef.current = null;
     remainingDurationRef.current = 0;
+    layout.kill();
 
-    noverlap.assign(graph, { maxIterations: 26, settings: { ratio: 1.18, margin: 8 } });
+    const includeTests = showTestsRef.current;
+    const visibleGraph = buildSubgraph(
+      graph,
+      (id) => includeTests || !graph.getNodeAttribute(id, 'isTestFixture'),
+    );
+    noverlap.assign(visibleGraph, { maxIterations: 26, settings: { ratio: 1.18, margin: 8 } });
+    copyPositions(visibleGraph, graph);
+
+    onLayoutTimingRef.current?.(Math.round(layoutElapsedRef.current));
 
     let frame = 0;
     const polish = () => {
-      gentlyShapeGraph(graph, 0.1);
+      gentlyShapeGraph(visibleGraph, 0.1);
+      copyPositions(visibleGraph, graph);
       sigma.refresh();
       frame += 1;
 
@@ -442,6 +520,45 @@ export default function GraphView2D({
     setLayoutPaused(false);
   }, []);
 
+  const startConvergenceSampling = useCallback(() => {
+    if (convergenceTimerRef.current) clearInterval(convergenceTimerRef.current);
+    convergenceTimerRef.current = setInterval(() => {
+      const layoutGraph = layoutGraphRef.current;
+      if (!layoutGraph || !layoutRef.current || layoutStartedAtRef.current === null) return;
+      const previous = lastSampleRef.current;
+      const next = new Map<string, { x: number; y: number }>();
+      let displacementSum = 0;
+      let count = 0;
+      layoutGraph.forEachNode((nodeId, attrs) => {
+        const x = attrs.x as number;
+        const y = attrs.y as number;
+        next.set(nodeId, { x, y });
+        const prev = previous?.get(nodeId);
+        if (prev) {
+          displacementSum += Math.hypot(x - prev.x, y - prev.y);
+          count += 1;
+        }
+      });
+      lastSampleRef.current = next;
+      if (!previous || count === 0) return;
+      const meanDisplacement = displacementSum / count;
+      if (meanDisplacement < CONVERGENCE_EPSILON) {
+        lowSamplesRef.current += 1;
+        if (lowSamplesRef.current >= CONVERGENCE_K) finalizeLayout();
+      } else {
+        lowSamplesRef.current = 0;
+      }
+    }, CONVERGENCE_SAMPLE_MS);
+  }, [finalizeLayout]);
+
+  const handleToggleTests = useCallback(() => {
+    const next = !showTestsRef.current;
+    showTestsRef.current = next;
+    setShowTests(next);
+    restartLayoutRef.current?.(next);
+    sigmaRef.current?.refresh();
+  }, []);
+
   const toggleLayoutPause = useCallback(() => {
     const layout = layoutRef.current;
     if (!layout) return;
@@ -449,14 +566,19 @@ export default function GraphView2D({
     if (computing) {
       timerRef.current && clearTimeout(timerRef.current);
       timerRef.current = null;
+      if (convergenceTimerRef.current) {
+        clearInterval(convergenceTimerRef.current);
+        convergenceTimerRef.current = null;
+      }
 
-      if (layoutStartedAtRef.current) {
+      if (layoutStartedAtRef.current !== null) {
         const elapsed = Date.now() - layoutStartedAtRef.current;
+        layoutElapsedRef.current += elapsed;
         remainingDurationRef.current = Math.max(0, remainingDurationRef.current - elapsed);
+        layoutStartedAtRef.current = null;
       }
 
       layout.stop();
-      layoutStartedAtRef.current = null;
       setComputing(false);
       setLayoutPaused(true);
       sigmaRef.current?.refresh();
@@ -467,12 +589,15 @@ export default function GraphView2D({
 
     layout.start();
     layoutStartedAtRef.current = Date.now();
+    lastSampleRef.current = null;
+    lowSamplesRef.current = 0;
+    startConvergenceSampling();
     setComputing(true);
     setLayoutPaused(false);
     timerRef.current = setTimeout(() => {
       finalizeLayout();
     }, Math.max(remainingDurationRef.current, 0));
-  }, [computing, finalizeLayout, layoutPaused]);
+  }, [computing, finalizeLayout, layoutPaused, startConvergenceSampling]);
 
   /* ═════════════════════════════════════════════════════════════════
      BOOTSTRAP — builds the graph, launches layout
@@ -481,6 +606,7 @@ export default function GraphView2D({
   function bootstrap(container: HTMLDivElement) {
     const { nodes, edges } = data;
     const N = nodes.length;
+    const rand = createSeededRandom(graphSeed(nodes.length, edges.length));
 
     /* ── 1. SEED LAYOUT — Fermat spiral for anchors ─────────────── */
     const SPIRAL_RADIUS  = Math.sqrt(N) * 30;
@@ -496,8 +622,8 @@ export default function GraphView2D({
       const r     = SPIRAL_RADIUS * Math.sqrt((i + 1) / Math.max(anchors.length, 1));
       const jitter = SPIRAL_RADIUS * 0.12;
       anchorPos.set(node.id, {
-        x: r * Math.cos(theta) + (Math.random() - 0.5) * jitter,
-        y: r * Math.sin(theta) + (Math.random() - 0.5) * jitter,
+        x: r * Math.cos(theta) + (rand() - 0.5) * jitter,
+        y: r * Math.sin(theta) + (rand() - 0.5) * jitter,
       });
     });
 
@@ -506,17 +632,17 @@ export default function GraphView2D({
 
     dependents.forEach(n => {
       if (n.type === 'import') {
-        seedPos.set(n.id, { x: (Math.random() - 0.5) * 5, y: (Math.random() - 0.5) * 5 });
+        seedPos.set(n.id, { x: (rand() - 0.5) * 5, y: (rand() - 0.5) * 5 });
         return;
       }
       const parent = n.fileId ? anchorPos.get(n.fileId) : null;
       if (parent) {
         seedPos.set(n.id, {
-          x: parent.x + (Math.random() - 0.5) * SCATTER_RADIUS,
-          y: parent.y + (Math.random() - 0.5) * SCATTER_RADIUS,
+          x: parent.x + (rand() - 0.5) * SCATTER_RADIUS,
+          y: parent.y + (rand() - 0.5) * SCATTER_RADIUS,
         });
       } else {
-        seedPos.set(n.id, { x: (Math.random() - 0.5) * SPIRAL_RADIUS * 0.3, y: (Math.random() - 0.5) * SPIRAL_RADIUS * 0.3 });
+        seedPos.set(n.id, { x: (rand() - 0.5) * SPIRAL_RADIUS * 0.3, y: (rand() - 0.5) * SPIRAL_RADIUS * 0.3 });
       }
     });
 
@@ -563,6 +689,7 @@ export default function GraphView2D({
         label:    n.label ?? n.id,
         nodeType: n.type,
         filePath: n.filePath,
+        isTestFixture: isTestOrFixturePath(n.filePath || ''),
         mass:     computeNodeMass(n.type, N),
       });
     });
@@ -577,7 +704,7 @@ export default function GraphView2D({
         size:      Math.max(0.5, vis.width),
         color:     vis.hue + vis.opacity,
         type:      'curved',
-        curvature: 0.12 + Math.random() * 0.08,
+        curvature: 0.12 + rand() * 0.08,
       });
     });
 
@@ -605,6 +732,12 @@ export default function GraphView2D({
 
       nodeReducer: (nid, attrs) => {
         const out = { ...attrs };
+
+        // ── Tests and fixtures layer (hidden by default) ──
+        if (!showTestsRef.current && attrs.isTestFixture) {
+          out.hidden = true;
+          return out;
+        }
 
         // ── Filter visibility ──
         const nodeType = attrs.nodeType as string;
@@ -675,6 +808,11 @@ export default function GraphView2D({
         const g    = graphRef.current;
         if (!g) return out;
         const [src, tgt] = g.extremities(eid);
+
+        if (!showTestsRef.current && (g.getNodeAttribute(src, 'isTestFixture') || g.getNodeAttribute(tgt, 'isTestFixture'))) {
+          out.hidden = true;
+          return out;
+        }
 
         if (isV && blast.size > 0) {
           const sIn = blast.has(src) || src === sel;
@@ -758,40 +896,102 @@ export default function GraphView2D({
     });
     sigma.on('leaveNode',  ()         => { container.style.cursor = 'default'; });
 
-    const inferred = forceAtlas2.inferSettings(graph);
-    const overrides = {
-      gravity:                        N < 500 ? 0.8 : N < 2000 ? 0.5 : N < 10000 ? 0.3 : 0.15,
-      scalingRatio:                   N < 500 ? 15  : N < 2000 ? 30  : N < 10000 ? 60  : 100,
-      slowDown:                       N < 500 ? 1   : N < 2000 ? 2   : N < 10000 ? 3   : 5,
-      barnesHutOptimize:              N > 200,
-      barnesHutTheta:                 N > 2000 ? 0.8 : 0.6,
+    const duration = N > 10000 ? 22000 : N > 5000 ? 18000 : N > 2000 ? 14000 : N > 500 ? 10000 : 7000;
+    remainingDurationRef.current = duration;
+    layoutElapsedRef.current = 0;
+
+    const overridesFor = (count: number) => ({
+      gravity:                        count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.15,
+      scalingRatio:                   count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 100,
+      slowDown:                       count < 500 ? 1   : count < 2000 ? 2   : count < 10000 ? 3   : 5,
+      barnesHutOptimize:              count > 200,
+      barnesHutTheta:                 count > 2000 ? 0.8 : 0.6,
       strongGravityMode:              false,
       outboundAttractionDistribution: true,
       linLogMode:                     false,
       adjustSizes:                    true,
       edgeWeightInfluence:            1,
+    });
+
+    // Layout runs on a subgraph: tests and fixtures are excluded while hidden.
+    const launchLayout = (includeTests: boolean, startNow: boolean) => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (convergenceTimerRef.current) {
+        clearInterval(convergenceTimerRef.current);
+        convergenceTimerRef.current = null;
+      }
+      layoutRef.current?.kill();
+      layoutRef.current = null;
+      layoutGraphRef.current = null;
+
+      const layoutGraph = buildSubgraph(
+        graph,
+        (id) => includeTests || !graph.getNodeAttribute(id, 'isTestFixture'),
+      );
+      if (layoutGraph.order === 0) return;
+
+      const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order) };
+      const layout = new FA2Layout(layoutGraph, { settings });
+      (layout as unknown as { worker: Worker }).worker.addEventListener('message', () => {
+        copyPositions(layoutGraph, graph);
+        sigma.refresh();
+      });
+      layoutRef.current = layout;
+      layoutGraphRef.current = layoutGraph;
+      lastSampleRef.current = null;
+      lowSamplesRef.current = 0;
+
+      restartLayoutRef.current = (nextIncludeTests: boolean) => {
+        if (!layoutRef.current) return;
+        const wasRunning = layoutStartedAtRef.current !== null;
+        if (wasRunning && layoutStartedAtRef.current !== null) {
+          layoutElapsedRef.current += Date.now() - layoutStartedAtRef.current;
+          layoutStartedAtRef.current = null;
+        }
+        remainingDurationRef.current = Math.max(0, duration - layoutElapsedRef.current);
+        launchLayout(nextIncludeTests, wasRunning);
+        if (!wasRunning) setComputing(false);
+      };
+
+      if (!startNow) return;
+      layout.start();
+      layoutStartedAtRef.current = Date.now();
+      startConvergenceSampling();
+      setComputing(true);
+      setLayoutPaused(false);
+      timerRef.current = setTimeout(() => {
+        finalizeLayout();
+      }, Math.max(remainingDurationRef.current, 0));
     };
 
-    const settings = { ...inferred, ...overrides };
-    const duration = N > 10000 ? 22000 : N > 5000 ? 18000 : N > 2000 ? 14000 : N > 500 ? 10000 : 7000;
-
-    const layout = new FA2Layout(graph, { settings });
-    layoutRef.current = layout;
-    layout.start();
-    remainingDurationRef.current = duration;
-    layoutStartedAtRef.current = Date.now();
-    setComputing(true);
-    setLayoutPaused(false);
-
-    timerRef.current = setTimeout(() => {
-      finalizeLayout();
-    }, duration);
+    launchLayout(showTestsRef.current, true);
   }
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative', background: '#06060a', overflow: 'hidden' }}>
       <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 0, backgroundImage: 'linear-gradient(rgba(0,217,255,0.02) 1px, transparent 1px), linear-gradient(90deg, rgba(0,217,255,0.02) 1px, transparent 1px)', backgroundSize: '48px 48px' }} />
       <div ref={containerRef} style={{ width: '100%', height: '100%', position: 'relative', zIndex: 1 }} />
+      {testNodeCount > 0 && (
+        <button
+          type="button"
+          onClick={handleToggleTests}
+          aria-pressed={showTests}
+          title={showTests ? 'Hide tests and fixtures' : 'Show tests and fixtures'}
+          style={{
+            position: 'absolute', top: 12, left: 12, zIndex: 10,
+            background: showTests ? 'rgba(0,217,255,0.12)' : 'rgba(13,17,23,0.82)',
+            border: '1px solid rgba(0,217,255,0.28)',
+            color: showTests ? '#00D9FF' : 'rgba(228,228,237,0.65)',
+            borderRadius: 4, padding: '5px 10px', cursor: 'pointer',
+            fontSize: 10, fontFamily: '"Courier New", monospace', letterSpacing: 0.5,
+          }}
+        >
+          {showTests ? 'HIDE' : 'SHOW'} TESTS &amp; FIXTURES ({testNodeCount})
+        </button>
+      )}
       {vectronMode && <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(0,255,148,0.01) 3px, rgba(0,255,148,0.01) 4px)' }} />}
       {vectronMode && blastIds.size > 0 && (
         <div style={{ position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)', background: 'rgba(255,59,48,0.1)', border: '1px solid rgba(255,59,48,0.45)', color: '#FF3B30', padding: '5px 18px', borderRadius: 20, fontSize: 12, fontFamily: '"Courier New", monospace', fontWeight: 700, letterSpacing: 1, zIndex: 10 }}>◈ {blastIds.size} NODES AFFECTED</div>
