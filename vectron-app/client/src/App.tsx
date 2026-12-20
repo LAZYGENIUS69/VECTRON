@@ -14,6 +14,8 @@ import ProcessPanel from './components/ProcessPanel';
 import ReportModal from './components/ReportModal';
 import MetricsDashboard from './components/MetricsDashboard';
 import AgentPanel from './components/AgentPanel';
+import IndexReportPanel from './components/IndexReportPanel';
+import type { IngestReport } from './lib/ingest/protocol';
 
 type AppTab = 'graph' | 'processes' | 'ask-ai' | 'metrics' | 'report' | 'agents';
 type LeftSidebarTab = 'explorer' | 'filters';
@@ -25,6 +27,7 @@ export default function App() {
     const mobileSheetTouchStartY = useRef(0);
     const mobileSheetTouchStartX = useRef(0);
     const [graph, setGraph] = useState<GraphData | null>(null);
+    const [ingestReport, setIngestReport] = useState<IngestReport | null>(null);
     const [activeTab, setActiveTab] = useState<AppTab>('graph');
     const [leftSidebarTab, setLeftSidebarTab] = useState<LeftSidebarTab>('explorer');
     const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
@@ -46,6 +49,14 @@ export default function App() {
         import: false,
         python_function: true,
         python_class: true,
+        java_class: true,
+        java_interface: true,
+        java_enum: true,
+        java_method: true,
+        kotlin_class: true,
+        kotlin_fun: true,
+        kotlin_object: true,
+        android_component: true,
         config: true,
         doc: true,
     });
@@ -130,8 +141,9 @@ export default function App() {
         }
     }, [graph]);
 
-    const handleGraph = useCallback((data: GraphData) => {
+    const handleGraph = useCallback((data: GraphData, report?: IngestReport) => {
         setGraph(data);
+        setIngestReport(report ?? null);
         setActiveTab('graph');
         setSelectedId(null);
         setFocusedFileId(null);
@@ -147,6 +159,7 @@ export default function App() {
 
     const handleUploadNew = useCallback(() => {
         setGraph(null);
+        setIngestReport(null);
         setActiveTab('graph');
         setSelectedId(null);
         setFocusedFileId(null);
@@ -330,6 +343,9 @@ export default function App() {
                             queryIds={queryNodeIds}
                         />
                     </>
+                )}
+                {graph && ingestReport && (
+                    <IndexReportPanel report={ingestReport} onClose={() => setIngestReport(null)} />
                 )}
             </div>
 

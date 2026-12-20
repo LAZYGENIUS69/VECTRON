@@ -1,6 +1,12 @@
 import * as babelParser from "@babel/parser";
-import traverse from "@babel/traverse";
+import traverseImport from "@babel/traverse";
 import * as t from "@babel/types";
+
+// @babel/traverse is CommonJS with a `default` export. Under Node ESM a
+// default import gives module.exports, so unwrap it once here. Bundlers and
+// the CJS build resolve the function directly and keep it as is.
+const traverse: typeof traverseImport =
+  (traverseImport as unknown as { default?: typeof traverseImport }).default ?? traverseImport;
 import { utf8ByteLength } from "./classify.js";
 import { basename, extname, normalizeRepoPath } from "./path.js";
 import type {

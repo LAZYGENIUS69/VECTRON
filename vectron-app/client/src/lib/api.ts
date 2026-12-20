@@ -1,5 +1,6 @@
 import type { AgentAnalysisResponse, DetectedProcess, GraphData, LLMConfig } from '../types/graph';
-import { detectProcessesLocally, getLocalFileContent, parseZipLocally } from './local-parser';
+import { detectProcessesLocally, readLocalFileContent } from './local-cache';
+import type { IngestProgress, IngestResult } from './ingest/protocol';
 import { getTurnstileToken } from './turnstile';
 
 const BASE = '/api';
@@ -112,19 +113,19 @@ async function fetchFromApi(input: RequestInfo | URL, init?: RequestInit): Promi
     }
 }
 
-/** Upload a zip file and receive the parsed graph JSON. */
-export async function uploadZip(file: File): Promise<GraphData> {
-    return parseZipLocally(file);
+export interface UploadZipCallbacks {
+    onProgress?: (progress: IngestProgress) => void;
+    onFiles?: (paths: string[]) => void;
+    signal?: AbortSignal;
 }
 
-function graphPayloadIsLarge(graphData: GraphData): boolean {
-    if (graphData.nodes.length > 1500 || graphData.edges.length > 4000) return true;
-
-    try {
-        return new TextEncoder().encode(JSON.stringify({ graphData })).length > 3 * 1024 * 1024;
-    } catch {
-        return true;
-    }
+/**
+ * Ingest a zip in the browser (streaming zip.js, worker pool, local graph).
+ * The pipeline is loaded on demand so the main bundle stays small.
+ */
+export async function uploadZip(file: File, callbacks: UploadZipCallbacks = {}): Promise<IngestResult> {
+    const { ingestZip } = await import('./ingest/pipeline');
+    return ingestZip(file, callbacks);
 }
 
 export async function cloneGithubRepo(githubUrl: string): Promise<GraphData> {
@@ -147,7 +148,7 @@ export async function cloneGithubRepo(githubUrl: string): Promise<GraphData> {
 
 /** Fetch source code of a specific file from the server cache. */
 export async function fetchFile(filePath: string): Promise<string> {
-    const localContent = getLocalFileContent(filePath);
+    const localContent = await readLocalFileContent(filePath);
     if (localContent !== undefined) {
         return localContent;
     }
@@ -165,27 +166,8 @@ export async function fetchFile(filePath: string): Promise<string> {
 }
 
 export async function detectProcesses(graphData: GraphData, focusNode?: string | null): Promise<DetectedProcess[]> {
-    if (graphPayloadIsLarge(graphData)) {
-        return detectProcessesLocally(graphData, focusNode);
-    }
-
-    const res = await fetchFromApi(`${BASE}/processes`, {
-        method: 'POST',
-        headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
-        body: JSON.stringify({ graphData, focusNode: focusNode || undefined }),
-    });
-
-    if (!res.ok) {
-        const error = await buildApiError(res);
-        if (/cors origin not allowed|payload too large|request entity too large/i.test(error.message)) {
-            return detectProcessesLocally(graphData, focusNode);
-        }
-        throw error;
-    }
-
-    const body = await res.json().catch(() => ({ processes: [] }));
-    const processes = Array.isArray(body.processes) ? body.processes : [];
-    return processes.length > 0 ? processes : detectProcessesLocally(graphData, focusNode);
+    // Browser-ingested graphs are always processed locally; no size gate.
+    return detectProcessesLocally(graphData, focusNode);
 }
 
 export async function queryCodebase(

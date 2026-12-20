@@ -12,6 +12,21 @@
       "types": "./dist/esm/index.d.ts",
       "import": "./dist/esm/index.js",
       "require": "./dist/cjs/index.js"
+    },
+    "./classify": {
+      "types": "./dist/esm/classify.d.ts",
+      "import": "./dist/esm/classify.js",
+      "require": "./dist/cjs/classify.js"
+    },
+    "./parser": {
+      "types": "./dist/esm/parser.d.ts",
+      "import": "./dist/esm/parser.js",
+      "require": "./dist/cjs/parser.js"
+    },
+    "./graph-assemble": {
+      "types": "./dist/esm/graph-assemble.d.ts",
+      "import": "./dist/esm/graph-assemble.js",
+      "require": "./dist/cjs/graph-assemble.js"
     }
   },
   "files": [
@@ -19,7 +34,8 @@
   ],
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/postbuild.mjs",
-    "test": "vitest run"
+    "test": "vitest run",
+    "bench:50k": "node scripts/bench-50k.mjs"
   },
   "dependencies": {
     "@babel/parser": "^7.24.0",

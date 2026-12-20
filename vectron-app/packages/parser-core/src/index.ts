@@ -1,10 +1,13 @@
 export {
   buildGraph,
+  buildGraphFromParsed,
   buildGraphWithReport,
   type AmbiguousCall,
   type BuildGraphOptions,
   type BuildGraphResult,
   type IngestReport,
+  type ParsedGraphFile,
+  type ParsedGraphInput,
 } from "./graph-builder.js";
 export {
   DEFAULT_MAX_PARSE_BYTES,
