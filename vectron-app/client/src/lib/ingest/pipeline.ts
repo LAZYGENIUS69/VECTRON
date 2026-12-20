@@ -1,4 +1,4 @@
-import zipWorkerUrl from '@zip.js/zip.js/dist/zip-web-worker.js?url';
+import zipWorkerSource from '@zip.js/zip.js/dist/zip-web-worker.js?raw';
 import { skipReasonFor } from '@vectron/parser-core/classify';
 import type { FileEntry } from '@zip.js/zip.js';
 import type { SourceFile } from '@vectron/parser-core';
@@ -11,6 +11,17 @@ import type {
 } from './protocol';
 import { WorkerPool, createInlinePool, defaultWorkerCount, type IngestPool } from './worker-pool';
 import { registerLocalArchive } from '../local-cache';
+
+/** Classic worker from raw source. Dev servers must not transform the worker file. */
+let zipWorkerBlobUrl: string | null = null;
+function createZipWorker(): Worker {
+  if (!zipWorkerBlobUrl) {
+    zipWorkerBlobUrl = URL.createObjectURL(
+      new Blob([zipWorkerSource], { type: 'text/javascript' }),
+    );
+  }
+  return new Worker(zipWorkerBlobUrl);
+}
 
 const FILES_PER_MESSAGE = 200;
 const READ_CONCURRENCY = 8;
@@ -109,7 +120,7 @@ export async function ingestZip(file: File, options: IngestOptions = {}): Promis
       ? {
           useWebWorkers: true,
           maxWorkers: workerCount,
-          createWorker: () => new Worker(zipWorkerUrl),
+          createWorker: () => createZipWorker(),
         }
       : { useWebWorkers: false },
   );
