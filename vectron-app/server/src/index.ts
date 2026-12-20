@@ -945,12 +945,12 @@ app.get("/api/gh-zip", async (req, res) => {
 });
 
 app.post("/api/query", async (req, res) => {
-  const { question, graphData: requestGraphData, llmConfig } = req.body as {
+  const { question, graphData: requestGraphData, context, llmConfig } = req.body as {
     question: string;
     graphData?: GraphData;
+    context?: string;
     llmConfig?: LLMConfigPayload;
   };
-  const resolved = resolveGraphData(req, requestGraphData);
 
   if (!question) {
     res.status(400).json({ error: "Missing question" });
@@ -960,14 +960,20 @@ app.post("/api/query", async (req, res) => {
   // Never log request content: length only.
   console.log(`[API] Query received (questionChars=${String(question).length})`);
 
-  if ("error" in resolved) {
-    sendGraphResolutionError(res, resolved.error);
-    return;
+  let summary: string;
+  if (typeof context === "string" && context.trim()) {
+    summary = context;
+  } else {
+    const resolved = resolveGraphData(req, requestGraphData);
+    if ("error" in resolved) {
+      sendGraphResolutionError(res, resolved.error);
+      return;
+    }
+    summary = buildCompactGraphSummary(resolved.graph);
   }
-  const graphData = resolved.graph;
 
   try {
-    const summary = buildCompactGraphSummary(graphData);
+    // summary already set
 
     const systemPrompt = `You are an expert software architect analyzing a real codebase.
 You have been given the actual nodes and edges of a dependency graph.
@@ -1060,43 +1066,59 @@ You MUST respond with ONLY valid JSON, no markdown, no backticks:
 });
 
 app.post("/api/node-summary", async (req, res) => {
-  const { graphData: requestGraphData, nodeId, label, type } = req.body as {
+  const { graphData: requestGraphData, nodeId, label, type, context } = req.body as {
     graphData?: GraphData;
-    nodeId: string;
-    label: string;
-    type: string;
+    nodeId?: string;
+    label?: string;
+    type?: string;
+    context?: string;
   };
-  const resolved = resolveGraphData(req, requestGraphData);
 
-  if ("error" in resolved) {
-    sendGraphResolutionError(res, resolved.error);
+  const hasContext = typeof context === "string" && context.trim().length > 0;
+  let node: GraphData["nodes"][number] | undefined;
+  let incoming: string[] = [];
+  let outgoing: string[] = [];
+  let resolvedLabel = label || "unknown";
+  let resolvedType = type || "unknown";
+  let filePath = "";
+
+  if (!hasContext) {
+    const resolved = resolveGraphData(req, requestGraphData);
+    if ("error" in resolved) {
+      sendGraphResolutionError(res, resolved.error);
+      return;
+    }
+    const graphData = resolved.graph;
+    if (!nodeId || !label || !type) {
+      res.status(400).json({ error: "Missing graphData, nodeId, label, or type", summary: "" });
+      return;
+    }
+    node = graphData.nodes.find((candidate) => candidate.id === nodeId);
+    if (!node) {
+      res.status(404).json({ error: "Node not found in graphData", summary: "" });
+      return;
+    }
+    incoming = graphData.edges
+      .filter((edge) => edge.target === nodeId)
+      .map((edge) => graphData.nodes.find((candidate) => candidate.id === edge.source)?.label ?? edge.source);
+    outgoing = graphData.edges
+      .filter((edge) => edge.source === nodeId)
+      .map((edge) => graphData.nodes.find((candidate) => candidate.id === edge.target)?.label ?? edge.target);
+    filePath = node.filePath;
+  }
+
+  if (!hasContext && (!nodeId || !label || !type)) {
+    res.status(400).json({ error: "Missing context or nodeId/label/type", summary: "" });
     return;
   }
-  const graphData = resolved.graph;
-
-  if (!nodeId || !label || !type) {
-    res.status(400).json({ error: "Missing graphData, nodeId, label, or type", summary: "" });
-    return;
-  }
-
-  const node = graphData.nodes.find((candidate) => candidate.id === nodeId);
-  if (!node) {
-    res.status(404).json({ error: "Node not found in graphData", summary: "" });
-    return;
-  }
-
-  const incoming = graphData.edges
-    .filter((edge) => edge.target === nodeId)
-    .map((edge) => graphData.nodes.find((candidate) => candidate.id === edge.source)?.label ?? edge.source);
-  const outgoing = graphData.edges
-    .filter((edge) => edge.source === nodeId)
-    .map((edge) => graphData.nodes.find((candidate) => candidate.id === edge.target)?.label ?? edge.target);
 
   try {
-    const systemPrompt = `Given this node '${label}' of type '${type}' in a codebase, write exactly one sentence describing what it likely does based on its name and connections.`;
-    const userMessage = `NODE LABEL: ${label}
-NODE TYPE: ${type}
-FILE PATH: ${node.filePath}
+    const systemPrompt = `Given this node '${resolvedLabel}' of type '${resolvedType}' in a codebase, write exactly one sentence describing what it likely does based on its name and connections.`;
+    const userMessage = hasContext
+      ? context as string
+      : `NODE LABEL: ${resolvedLabel}
+NODE TYPE: ${resolvedType}
+FILE PATH: ${filePath}
 INCOMING CONNECTIONS (${incoming.length}): ${incoming.length > 0 ? incoming.join(", ") : "None"}
 OUTGOING CONNECTIONS (${outgoing.length}): ${outgoing.length > 0 ? outgoing.join(", ") : "None"}
 
@@ -1226,18 +1248,32 @@ Rules:
 });
 
 app.post("/api/report", async (req, res) => {
-  const { graphData: requestGraphData } = req.body as { graphData?: GraphData };
-  const resolved = resolveGraphData(req, requestGraphData);
+  const { graphData: requestGraphData, context } = req.body as { graphData?: GraphData; context?: string };
 
-  if ("error" in resolved) {
-    sendGraphResolutionError(res, resolved.error);
-    return;
+  let summary: string;
+  let stats: ReportStats;
+  if (typeof context === "string" && context.trim()) {
+    summary = context;
+    stats = {
+      totalFiles: 0,
+      totalFunctions: 0,
+      mostConnectedComponent: "n/a",
+      mostConnectedDegree: 0,
+      deepestDependencyChain: "n/a",
+      deepestDependencyDepth: 0,
+    };
+  } else {
+    const resolved = resolveGraphData(req, requestGraphData);
+    if ("error" in resolved) {
+      sendGraphResolutionError(res, resolved.error);
+      return;
+    }
+    const graphData = resolved.graph;
+    summary = buildCompactGraphSummary(graphData);
+    stats = computeReportStats(graphData);
   }
-  const graphData = resolved.graph;
 
   try {
-    const summary = buildCompactGraphSummary(graphData);
-    const stats = computeReportStats(graphData);
     const systemPrompt = `You are a senior software architect. Analyze this codebase knowledge graph and generate a comprehensive intelligence report.
 Use extended reasoning to deeply analyze this codebase.
 Think step by step before writing each section.
@@ -1293,17 +1329,21 @@ Be specific, technical, and useful. Write like a senior engineer.`;
 });
 
 app.post("/api/agent-analysis", async (req, res) => {
-  const { graphData: requestGraphData } = req.body as { graphData?: GraphData };
-  const resolved = resolveGraphData(req, requestGraphData);
+  const { graphData: requestGraphData, context } = req.body as { graphData?: GraphData; context?: string };
 
-  if ("error" in resolved) {
-    sendGraphResolutionError(res, resolved.error);
-    return;
+  let graphSummary: string;
+  if (typeof context === "string" && context.trim()) {
+    graphSummary = `GRAPH DATA:\n${context}`;
+  } else {
+    const resolved = resolveGraphData(req, requestGraphData);
+    if ("error" in resolved) {
+      sendGraphResolutionError(res, resolved.error);
+      return;
+    }
+    graphSummary = `GRAPH DATA:\n${buildCompactGraphSummary(resolved.graph)}`;
   }
-  const graphData = resolved.graph;
 
   try {
-    const graphSummary = `GRAPH DATA:\n${buildCompactGraphSummary(graphData)}`;
 
     const securityPrompt = `You are a senior security engineer analyzing a codebase knowledge graph. Identify security concerns including:
 - Exposed API endpoints with no apparent auth

@@ -16,8 +16,11 @@ describe('tests and fixtures layer', () => {
         expect(isTestOrFixturePath('src/util.ts')).toBe(false);
         expect(isTestOrFixturePath('src/contest.ts')).toBe(false);
         expect(isTestOrFixturePath('src/specification/parse.ts')).toBe(false);
-        expect(isTestOrFixturePath('src/testing/runner.ts')).toBe(false);
         expect(isTestOrFixturePath('README.md')).toBe(false);
+        // TypeScript-repo paths
+        expect(isTestOrFixturePath('tests/baselines/reference/foo.ts')).toBe(true);
+        expect(isTestOrFixturePath('tests/cases/classes.ts')).toBe(true);
+        expect(isTestOrFixturePath('src/foo.snap')).toBe(true);
     });
 
     it('seeded PRNG is deterministic for the same graph', () => {

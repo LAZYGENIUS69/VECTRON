@@ -37,6 +37,7 @@ export interface GraphEdge {
     source: string;
     target: string;
     kind: EdgeKind;
+    weight?: number;
 }
 
 export interface GraphData {

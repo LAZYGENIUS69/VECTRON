@@ -22,7 +22,7 @@ import FA2Layout from 'graphology-layout-forceatlas2/worker';
 import forceAtlas2 from 'graphology-layout-forceatlas2';
 import noverlap from 'graphology-layout-noverlap';
 import EdgeCurveProgram from '@sigma/edge-curve';
-import type { GraphData } from '../types/graph';
+import type { GraphData, GraphNode, GraphEdge } from '../types/graph';
 import { createSeededRandom, graphSeed, isTestOrFixturePath } from '../lib/graph-layers';
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -81,13 +81,14 @@ const EDGE_LEGEND = [
 ];
 
 const POLISH_FRAMES = 18;
+const LARGE_GRAPH_THRESHOLD = 15000;
 const FAR_NODE_RADIUS = 460;
 const BALANCED_RADIUS = 330;
 const ISOLATED_RADIUS = 120;
 const MAX_EDGE_LENGTH = 280;
 const MIN_NODE_GAP = 18;
 const CONVERGENCE_SAMPLE_MS = 250;
-const CONVERGENCE_EPSILON = 4;
+const CONVERGENCE_EPSILON = 0.004;
 const CONVERGENCE_K = 16;
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -285,6 +286,7 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12, includeNode?: (nodeId: 
     }
   });
 
+  if (nodeIds.length <= 4000) {
   for (let i = 0; i < nodeIds.length; i++) {
     const a = nodeIds[i];
     if (degreeOf(a) === 0) continue;
@@ -312,11 +314,89 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12, includeNode?: (nodeId: 
       graph.setNodeAttribute(b, 'y', by + ny * push);
     }
   }
+  }
 }
 
 /* ═══════════════════════════════════════════════════════════════════
    COMPONENT
    ═══════════════════════════════════════════════════════════════════ */
+
+/* ═══════════════════════════════════════════════════════════════════
+   LOD — module aggregation helpers (huge-graph mode)
+   ═══════════════════════════════════════════════════════════════════ */
+
+function lodDirOf(filePath: string): string {
+  const parts = (filePath || '').replace(/\\/g, '/').split('/');
+  parts.pop();
+  return parts.filter(Boolean).join('/');
+}
+
+function lodAdaptiveDepth(dirs: string[], target = 300): number {
+  let bestDepth = 1;
+  let bestDiff = Infinity;
+  for (let d = 1; d <= 6; d++) {
+    const set = new Set(dirs.map((dir) => {
+      const segs = dir.split('/').filter(Boolean);
+      return segs.slice(0, d).join('/') || 'root';
+    }));
+    const diff = Math.abs(set.size - target);
+    if (diff < bestDiff) { bestDiff = diff; bestDepth = d; }
+  }
+  return bestDepth;
+}
+
+function lodAggregate(data: GraphData, pathPrefix: string | null): GraphData {
+  const prefix = pathPrefix ? pathPrefix.replace(/\\/g, '/').replace(/\/$/, '') : null;
+  const nodes = prefix
+    ? data.nodes.filter((n) => {
+        const p = (n.filePath || '').replace(/\\/g, '/');
+        return p === prefix || p.startsWith(prefix + '/');
+      })
+    : data.nodes;
+  if (nodes.length === 0) return { nodes: [], edges: [], crossModuleEdges: 0 };
+  const dirs = nodes.map((n) => lodDirOf(n.filePath));
+  const depth = lodAdaptiveDepth(dirs);
+  const moduleKey = (dir: string) => {
+    const segs = dir.split('/').filter(Boolean);
+    const d = Math.min(depth, Math.max(1, segs.length));
+    return segs.slice(0, d).join('/') || 'root';
+  };
+  const nodeToMod = new Map<string, string>();
+  nodes.forEach((n) => nodeToMod.set(n.id, moduleKey(lodDirOf(n.filePath))));
+  const modSet = Array.from(new Set(nodeToMod.values()));
+  const modNodes = modSet.map((mod) => {
+    const children = nodes.filter((n) => nodeToMod.get(n.id) === mod);
+    return {
+      id: 'mod:' + mod,
+      label: mod.split('/').pop() || mod || 'root',
+      type: 'file' as GraphNode['type'],
+      fileId: 'mod:' + mod,
+      filePath: mod,
+      centrality: children.length / Math.max(1, nodes.length),
+      module: mod.split('/')[0] || 'root',
+    };
+  });
+  const edgeMap = new Map<string, { source: string; target: string; weight: number }>();
+  data.edges.forEach((e) => {
+    const sm = nodeToMod.get(e.source);
+    const tm = nodeToMod.get(e.target);
+    if (!sm || !tm || sm === tm) return;
+    const a = 'mod:' + sm;
+    const b = 'mod:' + tm;
+    const key = a + '->' + b;
+    const existing = edgeMap.get(key);
+    if (existing) existing.weight += 1;
+    else edgeMap.set(key, { source: a, target: b, weight: 1 });
+  });
+  const modEdges = Array.from(edgeMap.values()).map((e, i) => ({
+    id: 'me' + i,
+    source: e.source,
+    target: e.target,
+    kind: 'IMPORTS' as GraphEdge['kind'],
+    weight: e.weight,
+  }));
+  return { nodes: modNodes, edges: modEdges, crossModuleEdges: modEdges.length };
+}
 
 interface Props {
   data:           GraphData;
@@ -359,6 +439,9 @@ export default function GraphView2D({
   const layoutElapsedRef = useRef(0);
   const layoutGraphRef = useRef<Graph | null>(null);
   const lastSampleRef = useRef<Map<string, { x: number; y: number }> | null>(null);
+  const sampleNodeIdsRef = useRef<string[] | null>(null);
+  const samplePositionsRef = useRef<Float32Array | null>(null);
+  const sampleHasPrevRef = useRef(false);
   const lowSamplesRef = useRef(0);
   const restartLayoutRef = useRef<((includeTests: boolean) => void) | null>(null);
   const showTestsRef = useRef(false);
@@ -377,6 +460,7 @@ export default function GraphView2D({
   const eFilterRef = useRef(edgeFilters);
   const queryRef  = useRef(queryIds);
 
+  useEffect(() => { setLodShowAll(false); setLodPath(null); }, [data]);
   useEffect(() => { vModeRef.current = vectronMode; }, [vectronMode]);
   useEffect(() => { fileViewModeRef.current = fileViewMode; }, [fileViewMode]);
   useEffect(() => { interactiveRef.current = interactive; }, [interactive]);
@@ -393,10 +477,45 @@ export default function GraphView2D({
   const [computing, setComputing] = useState(false);
   const [layoutPaused, setLayoutPaused] = useState(false);
   const [showTests, setShowTests] = useState(false);
+  const [lodShowAll, setLodShowAll] = useState(false);
+  const [lodPath, setLodPath] = useState<string | null>(null);
+  const [lodBudget, setLodBudget] = useState(15000);
+  const [lodWarning, setLodWarning] = useState(false);
   const testNodeCount = useMemo(
     () => data.nodes.filter((node) => isTestOrFixturePath(node.filePath || '')).length,
     [data],
   );
+
+  const effectiveData = useMemo(() => {
+    if (!data || !data.nodes || data.nodes.length === 0) return data;
+    if (lodShowAll) {
+      if (data.nodes.length <= lodBudget) return data;
+      const keep = new Set(data.nodes.slice(0, lodBudget).map((n) => n.id));
+      return {
+        nodes: data.nodes.filter((n) => keep.has(n.id)),
+        edges: data.edges.filter((e) => keep.has(e.source) && keep.has(e.target)),
+        crossModuleEdges: data.crossModuleEdges,
+      };
+    }
+    if (data.nodes.length <= LARGE_GRAPH_THRESHOLD) return data;
+    if (lodPath) {
+      const prefix = lodPath;
+      const filteredNodes = data.nodes.filter((n) => {
+        const p = (n.filePath || '').replace(/\\/g, '/');
+        return p === prefix || p.startsWith(prefix + '/');
+      });
+      if (filteredNodes.length > 0 && filteredNodes.length <= Math.max(LARGE_GRAPH_THRESHOLD, lodBudget)) {
+        const keep = new Set(filteredNodes.map((n) => n.id));
+        return {
+          nodes: filteredNodes,
+          edges: data.edges.filter((e) => keep.has(e.source) && keep.has(e.target)),
+          crossModuleEdges: data.crossModuleEdges,
+        };
+      }
+      return lodAggregate(data, lodPath);
+    }
+    return lodAggregate(data, null);
+  }, [data, lodShowAll, lodPath, lodBudget]);
 
   /* ─── lifecycle ────────────────────────────────────────────────── */
 
@@ -418,6 +537,9 @@ export default function GraphView2D({
     layoutElapsedRef.current = 0;
     layoutGraphRef.current = null;
     lastSampleRef.current = null;
+    sampleNodeIdsRef.current = null;
+    samplePositionsRef.current = null;
+    sampleHasPrevRef.current = false;
     lowSamplesRef.current = 0;
     restartLayoutRef.current = null;
     sigmaRef.current?.kill();
@@ -430,7 +552,7 @@ export default function GraphView2D({
   // Handle data changes and initialization
   useEffect(() => {
     const el = containerRef.current;
-    if (!el || !data) return;
+    if (!el || !effectiveData) return;
 
     let didBoot = false;
     const ro = new ResizeObserver(entries => {
@@ -448,7 +570,7 @@ export default function GraphView2D({
       ro.disconnect();
       cleanup();
     };
-  }, [data, cleanup]); // eslint-disable-line react-hooks/exhaustive-deps
+      }, [effectiveData, cleanup]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Trigger repaint when highlight state or filters change
   useEffect(() => { 
@@ -495,19 +617,21 @@ export default function GraphView2D({
       graph,
       (id) => includeTests || !graph.getNodeAttribute(id, 'isTestFixture'),
     );
-    noverlap.assign(visibleGraph, { maxIterations: 26, settings: { ratio: 1.18, margin: 8 } });
+    const noverlapIters = visibleGraph.order > 10000 ? 6 : visibleGraph.order > 5000 ? 12 : 26;
+    noverlap.assign(visibleGraph, { maxIterations: noverlapIters, settings: { ratio: 1.18, margin: 8 } });
     copyPositions(visibleGraph, graph);
 
     onLayoutTimingRef.current?.(Math.round(layoutElapsedRef.current));
 
+    const polishFrames = visibleGraph.order > 10000 ? 2 : visibleGraph.order > 5000 ? 6 : POLISH_FRAMES;
     let frame = 0;
     const polish = () => {
-      gentlyShapeGraph(visibleGraph, 0.1);
+      if (visibleGraph.order <= 10000) gentlyShapeGraph(visibleGraph, 0.1);
       copyPositions(visibleGraph, graph);
       sigma.refresh();
       frame += 1;
 
-      if (frame < POLISH_FRAMES) {
+      if (frame < polishFrames) {
         polishFrameRef.current = requestAnimationFrame(polish);
         return;
       }
@@ -521,28 +645,56 @@ export default function GraphView2D({
   }, []);
 
   const startConvergenceSampling = useCallback(() => {
-    if (convergenceTimerRef.current) clearInterval(convergenceTimerRef.current);
+    if (convergenceTimerRef.current) {
+      clearInterval(convergenceTimerRef.current);
+      convergenceTimerRef.current = null;
+    }
+    const layoutGraph = layoutGraphRef.current;
+    if (!layoutGraph || layoutGraph.order === 0 || layoutGraph.order > 5000) return;
+    // Allocate reusable Float32Array for positions (no per-sample Map).
+    if (!sampleNodeIdsRef.current || sampleNodeIdsRef.current.length !== layoutGraph.order) {
+      const ids: string[] = [];
+      layoutGraph.forEachNode((nodeId) => { ids.push(nodeId); });
+      sampleNodeIdsRef.current = ids;
+      samplePositionsRef.current = new Float32Array(ids.length * 2);
+      sampleHasPrevRef.current = false;
+    }
     convergenceTimerRef.current = setInterval(() => {
-      const layoutGraph = layoutGraphRef.current;
-      if (!layoutGraph || !layoutRef.current || layoutStartedAtRef.current === null) return;
-      const previous = lastSampleRef.current;
-      const next = new Map<string, { x: number; y: number }>();
-      let displacementSum = 0;
+      const lg = layoutGraphRef.current;
+      if (!lg || !layoutRef.current || layoutStartedAtRef.current === null) return;
+      if (lg.order > 5000) return;
+      const ids = sampleNodeIdsRef.current;
+      const positions = samplePositionsRef.current;
+      if (!ids || !positions || ids.length !== lg.order) return;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      let dispSum = 0;
       let count = 0;
-      layoutGraph.forEachNode((nodeId, attrs) => {
+      for (let i = 0; i < ids.length; i++) {
+        const attrs = lg.getNodeAttributes(ids[i]);
         const x = attrs.x as number;
         const y = attrs.y as number;
-        next.set(nodeId, { x, y });
-        const prev = previous?.get(nodeId);
-        if (prev) {
-          displacementSum += Math.hypot(x - prev.x, y - prev.y);
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        const px = positions[i * 2];
+        const py = positions[i * 2 + 1];
+        if (sampleHasPrevRef.current) {
+          dispSum += Math.hypot(x - px, y - py);
           count += 1;
         }
-      });
-      lastSampleRef.current = next;
-      if (!previous || count === 0) return;
-      const meanDisplacement = displacementSum / count;
-      if (meanDisplacement < CONVERGENCE_EPSILON) {
+        positions[i * 2] = x;
+        positions[i * 2 + 1] = y;
+      }
+      if (!sampleHasPrevRef.current) {
+        sampleHasPrevRef.current = true;
+        return;
+      }
+      if (count === 0) return;
+      const diag = Math.hypot(maxX - minX, maxY - minY) || 1;
+      const meanDisplacement = dispSum / count;
+      const normalized = meanDisplacement / diag;
+      if (normalized < CONVERGENCE_EPSILON) {
         lowSamplesRef.current += 1;
         if (lowSamplesRef.current >= CONVERGENCE_K) finalizeLayout();
       } else {
@@ -604,7 +756,7 @@ export default function GraphView2D({
      ═════════════════════════════════════════════════════════════════ */
 
   function bootstrap(container: HTMLDivElement) {
-    const { nodes, edges } = data;
+    const { nodes, edges } = effectiveData;
     const N = nodes.length;
     const rand = createSeededRandom(graphSeed(nodes.length, edges.length));
 
@@ -699,11 +851,12 @@ export default function GraphView2D({
       if (!graph.hasNode(e.source) || !graph.hasNode(e.target)) return;
       if (graph.hasEdge(e.source, e.target)) return;
       const vis = LINK_VISUALS[e.kind] ?? LINK_VISUALS._fallback;
+      const w = (e as { weight?: number }).weight ?? 1;
       graph.addEdge(e.source, e.target, {
         kind:      e.kind,
-        size:      Math.max(0.5, vis.width),
+        size:      Math.max(0.5, vis.width * (1 + Math.log1p(w) * 0.35)),
         color:     vis.hue + vis.opacity,
-        type:      'curved',
+        type:      N > 10000 ? 'line' : 'curved',
         curvature: 0.12 + rand() * 0.08,
       });
     });
@@ -711,13 +864,13 @@ export default function GraphView2D({
 
     /* ── 7. SIGMA RENDERER ──────────────────────────────────────── */
     const sigma = new Sigma(graph, container, {
-      renderLabels: true,
+      renderLabels: N <= 12000,
       labelFont:    '"Courier New", Courier, monospace',
       labelSize:    11,
       labelWeight:  '600',
       labelColor:   { color: '#e4e4ed' },
-      labelRenderedSizeThreshold: 8,
-      labelDensity:               0.12,
+      labelRenderedSizeThreshold: N > 5000 ? 12 : 8,
+      labelDensity:               N > 5000 ? 0.06 : 0.12,
       labelGridCellSize:          65,
       renderEdgeLabels,
       defaultEdgeType:    'curved',
@@ -882,6 +1035,10 @@ export default function GraphView2D({
       if (!interactiveRef.current) return;
       const attrs = graph.getNodeAttributes(node);
       console.log('Clicked node:', attrs.label ?? node);
+      if (typeof node === 'string' && node.startsWith('mod:')) {
+        setLodPath(node.slice(4));
+        return;
+      }
       clickRef.current(node);
       if (fileViewModeRef.current) {
         fileViewRef.current(node);
@@ -896,7 +1053,7 @@ export default function GraphView2D({
     });
     sigma.on('leaveNode',  ()         => { container.style.cursor = 'default'; });
 
-    const duration = N > 10000 ? 22000 : N > 5000 ? 18000 : N > 2000 ? 14000 : N > 500 ? 10000 : 7000;
+    const duration = N > 10000 ? 12000 : N > 5000 ? 10000 : N > 2000 ? 14000 : N > 500 ? 10000 : 7000;
     remainingDurationRef.current = duration;
     layoutElapsedRef.current = 0;
 
@@ -935,13 +1092,21 @@ export default function GraphView2D({
 
       const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order) };
       const layout = new FA2Layout(layoutGraph, { settings });
+      let lastWorkerRefresh = 0;
       (layout as unknown as { worker: Worker }).worker.addEventListener('message', () => {
         copyPositions(layoutGraph, graph);
-        sigma.refresh();
+        const now = performance.now();
+        if (now - lastWorkerRefresh > 120) {
+          sigma.refresh();
+          lastWorkerRefresh = now;
+        }
       });
       layoutRef.current = layout;
       layoutGraphRef.current = layoutGraph;
       lastSampleRef.current = null;
+      sampleNodeIdsRef.current = null;
+      samplePositionsRef.current = null;
+      sampleHasPrevRef.current = false;
       lowSamplesRef.current = 0;
 
       restartLayoutRef.current = (nextIncludeTests: boolean) => {
@@ -991,6 +1156,46 @@ export default function GraphView2D({
         >
           {showTests ? 'HIDE' : 'SHOW'} TESTS &amp; FIXTURES ({testNodeCount})
         </button>
+      )}
+      {data.nodes.length > LARGE_GRAPH_THRESHOLD && (
+        <div style={{ position: 'absolute', top: 12, right: 14, zIndex: 12, display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', borderRadius: 4, padding: '4px 8px' }}>
+            <span style={{ color: 'rgba(228,228,237,0.65)', fontSize: 9, fontFamily: 'monospace' }}>NODE CAP</span>
+            <input type="range" min={5000} max={50000} step={1000} value={lodBudget} onChange={(e) => setLodBudget(Number(e.target.value))} style={{ width: 90 }} />
+            <span style={{ color: '#00D9FF', fontSize: 9, fontFamily: 'monospace' }}>{lodBudget}</span>
+          </div>
+          {lodPath && (
+            <button type="button" onClick={() => setLodPath(null)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
+              BACK (module view)
+            </button>
+          )}
+          {!lodShowAll ? (
+            <button type="button" onClick={() => setLodWarning(true)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
+              SHOW ALL NODES
+            </button>
+          ) : (
+            <button type="button" onClick={() => setLodShowAll(false)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
+              MODULE VIEW
+            </button>
+          )}
+          {lodPath && (
+            <div style={{ color: 'rgba(228,228,237,0.5)', fontSize: 9, fontFamily: 'monospace', maxWidth: 220, textAlign: 'right' }}>
+              {lodPath}
+            </div>
+          )}
+        </div>
+      )}
+      {lodWarning && (
+        <div style={{ position: 'absolute', inset: 0, zIndex: 30, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ background: '#0d1117', border: '1px solid rgba(255,159,10,0.45)', borderRadius: 8, padding: 20, maxWidth: 360, color: '#e4e4ed', fontFamily: 'monospace', fontSize: 12 }}>
+            <div style={{ marginBottom: 10, color: '#FF9F0A', fontWeight: 700 }}>WARNING</div>
+            <div style={{ marginBottom: 16 }}>Rendering all {data.nodes.length} nodes may freeze the browser. Continue?</div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button type="button" onClick={() => setLodWarning(false)} style={{ background: 'transparent', border: '1px solid rgba(228,228,237,0.3)', color: '#e4e4ed', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontFamily: 'monospace', fontSize: 11 }}>Cancel</button>
+              <button type="button" onClick={() => { setLodShowAll(true); setLodWarning(false); }} style={{ background: 'rgba(255,159,10,0.2)', border: '1px solid #FF9F0A', color: '#FF9F0A', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontFamily: 'monospace', fontSize: 11 }}>Show all</button>
+            </div>
+          </div>
+        </div>
       )}
       {vectronMode && <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(0,255,148,0.01) 3px, rgba(0,255,148,0.01) 4px)' }} />}
       {vectronMode && blastIds.size > 0 && (

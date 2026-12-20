@@ -5,14 +5,17 @@
  * from the render and layout by default and can be shown with a toggle.
  */
 
-const TEST_FIXTURE_DIRS = new Set(['__tests__', 'fixtures', 'e2e', 'benchmarks']);
+const TEST_FIXTURE_DIRS = new Set(['__tests__', 'fixtures', 'e2e', 'benchmarks', 'tests', 'testing', 'specs', 'spec', '__snapshots__', 'baselines', 'baseline', 'testdata', 'mocks', 'mock']);
 const TEST_SPEC_FILE = /\.(test|spec)\.[^./]+$/;
+const TEST_FIXTURE_DIR_RE = /(^|\/)(tests?|testing|specs?|__snapshots__|baselines?|testdata|mocks?)(\/|$)/i;
 
 export function isTestOrFixturePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/').toLowerCase();
   const segments = normalized.split('/');
   const base = segments[segments.length - 1] ?? '';
   if (TEST_SPEC_FILE.test(base)) return true;
+  if (base.endsWith('.snap')) return true;
+  if (TEST_FIXTURE_DIR_RE.test(normalized)) return true;
   for (let i = 0; i < segments.length - 1; i += 1) {
     if (TEST_FIXTURE_DIRS.has(segments[i])) return true;
   }

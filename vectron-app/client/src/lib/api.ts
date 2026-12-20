@@ -1,5 +1,6 @@
 import type { AgentAnalysisResponse, DetectedProcess, GraphData, LLMConfig } from '../types/graph';
 import { detectProcessesLocally, readLocalFileContent } from './local-cache';
+import { buildQueryContext, buildNodeContext, buildReportContext, buildAgentContext } from './query-context';
 import type { IngestProgress, IngestResult } from './ingest/protocol';
 import { getTurnstileToken } from './turnstile';
 
@@ -109,7 +110,7 @@ async function fetchFromApi(input: RequestInfo | URL, init?: RequestInit): Promi
             throw new Error('VECTRON backend is not reachable. Start the server in `vectron-app` and refresh the page.');
         }
 
-        throw error instanceof Error ? error : new Error('Network request failed');
+        throw new Error('Request failed. Check your connection and try again.');
     }
 }
 
@@ -157,10 +158,13 @@ export async function queryCodebase(
     question: string,
     llmConfig?: LLMConfig,
 ): Promise<{ explanation: string; relevantNodes: string[]; provider: string }> {
+    const context = buildQueryContext(graphData, question, 4000);
+    const requestBody = JSON.stringify({ question, context, llmConfig });
+    if (requestBody.length > 1_000_000) throw new Error('Request is too large. Try a smaller repository.');
     const res = await fetchFromApi(`${BASE}/query`, {
         method: 'POST',
         headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
-        body: JSON.stringify({ graphData, question, llmConfig }),
+        body: requestBody,
     });
 
     if (!res.ok) {
@@ -186,10 +190,13 @@ export async function fetchNodeSummary(
     label: string,
     type: string,
 ): Promise<string> {
+    const context = buildNodeContext(graphData, nodeId, 2000);
+    const requestBody = JSON.stringify({ nodeId, label, type, context });
+    if (requestBody.length > 1_000_000) throw new Error('Request is too large. Try a smaller repository.');
     const res = await fetchFromApi(`${BASE}/node-summary`, {
         method: 'POST',
         headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
-        body: JSON.stringify({ graphData, nodeId, label, type }),
+        body: requestBody,
     });
 
     if (!res.ok) {
@@ -204,10 +211,13 @@ export async function fetchNodeSummary(
 }
 
 export async function generateReport(graphData: GraphData): Promise<string> {
+    const context = buildReportContext(graphData, 4000);
+    const requestBody = JSON.stringify({ context });
+    if (requestBody.length > 1_000_000) throw new Error('Request is too large. Try a smaller repository.');
     const res = await fetchFromApi(`${BASE}/report`, {
         method: 'POST',
         headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
-        body: JSON.stringify({ graphData }),
+        body: requestBody,
     });
 
     if (!res.ok) {
@@ -219,10 +229,13 @@ export async function generateReport(graphData: GraphData): Promise<string> {
 }
 
 export async function generateAgentAnalysis(graphData: GraphData): Promise<AgentAnalysisResponse> {
+    const context = buildAgentContext(graphData, 4000);
+    const requestBody = JSON.stringify({ context });
+    if (requestBody.length > 1_000_000) throw new Error('Request is too large. Try a smaller repository.');
     const res = await fetchFromApi(`${BASE}/agent-analysis`, {
         method: 'POST',
         headers: withSessionHeaders({ 'Content-Type': 'application/json', ...(await turnstileHeaders()) }),
-        body: JSON.stringify({ graphData }),
+        body: requestBody,
     });
 
     if (!res.ok) {
