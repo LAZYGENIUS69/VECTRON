@@ -8,6 +8,13 @@ export default defineConfig({
     // So Vite should be served from root in both dev + prod.
     base: '/',
     plugins: [react()],
+    // Browser workers have no Node `process`. Babel reads these env flags at load time.
+    define: {
+        'process.env.BABEL_TYPES_8_BREAKING': 'false',
+        'process.env.BABEL_8_BREAKING': 'false',
+        'process.env.DEBUG': 'undefined',
+        'process.env.FORCE_COLOR': 'undefined',
+    },
     server: {
         proxy: {
             '/health': {
