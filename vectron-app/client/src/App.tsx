@@ -157,6 +157,17 @@ export default function App() {
         setRightSidebarOpen(!isMobile);
     }, [isMobile]);
 
+    const handleLayoutTiming = useCallback((layoutMs: number) => {
+        setIngestReport((prev) => prev ? {
+            ...prev,
+            timings: {
+                parseMs: prev.timings?.parseMs ?? 0,
+                resolveMs: prev.timings?.resolveMs ?? 0,
+                layoutMs,
+            },
+        } : prev);
+    }, []);
+
     const handleUploadNew = useCallback(() => {
         setGraph(null);
         setIngestReport(null);
@@ -341,6 +352,7 @@ export default function App() {
                             nodeFilters={nodeFilters}
                             edgeFilters={edgeFilters}
                             queryIds={queryNodeIds}
+                            onLayoutTiming={handleLayoutTiming}
                         />
                     </>
                 )}
