@@ -86,42 +86,96 @@ const EXTENSION_CANDIDATES = [
   "/__init__.py",
 ];
 
-function resolveImport(importerPath: string, specifier: string, knownPaths: Set<string>): string | null {
-  let bases: string[] = [];
+export interface ImportResolver {
+  (importerPath: string, specifier: string): string | null;
+}
 
-  if (specifier.startsWith("./") || specifier.startsWith("../")) {
-    const base = dirname(importerPath);
-    bases = [joinPath(base, specifier)];
-  } else if (/^\.+[A-Za-z0-9_.-]*$/.test(specifier)) {
-    bases = [resolveRelativePythonImport(importerPath, specifier)];
-  } else if (specifier.includes(".")) {
-    bases = [specifier.replace(/\./g, "/")];
-  } else {
-    bases = [specifier];
-  }
+/**
+ * Builds a memoized import resolver for one set of known file paths.
+ *
+ * Bare specifiers used to scan every known path for every call. The suffix
+ * index maps "name + extension" to the unique matching file (or null when
+ * several files match), so each bare lookup is a map read. Results, including
+ * misses, are cached per importer and specifier.
+ */
+export function createImportResolver(knownPaths: Set<string>): ImportResolver {
+  let bareIndex: Map<string, string | null> | null = null;
+  const cache = new Map<string, string | null>();
 
-  for (const baseCandidate of bases) {
-    for (const extension of EXTENSION_CANDIDATES) {
-      const candidate = `${baseCandidate}${extension}`.replace(/\\/g, "/");
-      if (knownPaths.has(candidate)) return candidate;
-    }
-  }
-
-  // Bare module names (e.g. Python `from payments import handle_request`
-  // for src/payments.py): accept only an unambiguous suffix match.
-  if (!specifier.startsWith(".") && !specifier.includes("/")) {
-    const matches = new Set<string>();
+  const buildBareIndex = (): Map<string, string | null> => {
+    if (bareIndex) return bareIndex;
+    const index = new Map<string, string | null>();
     for (const known of knownPaths) {
       for (const extension of EXTENSION_CANDIDATES) {
-        if (extension && known.endsWith(`/${specifier}${extension}`)) {
-          matches.add(known);
+        if (!extension || !known.endsWith(extension)) continue;
+        const stem = known.slice(0, known.length - extension.length);
+        const slash = stem.lastIndexOf("/");
+        const segment = slash === -1 ? stem : stem.slice(slash + 1);
+        if (!segment) continue;
+        const key = `${segment}${extension}`;
+        if (!index.has(key)) {
+          index.set(key, known);
+        } else if (index.get(key) !== known) {
+          index.set(key, null);
         }
       }
     }
-    if (matches.size === 1) return [...matches][0];
-  }
+    bareIndex = index;
+    return index;
+  };
 
-  return null;
+  return (importerPath: string, specifier: string): string | null => {
+    const cacheKey = `${importerPath}\0${specifier}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey) ?? null;
+
+    let resolved: string | null = null;
+    let bases: string[] = [];
+
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      const base = dirname(importerPath);
+      bases = [joinPath(base, specifier)];
+    } else if (/^\.+[A-Za-z0-9_.-]*$/.test(specifier)) {
+      bases = [resolveRelativePythonImport(importerPath, specifier)];
+    } else if (specifier.includes(".")) {
+      bases = [specifier.replace(/\./g, "/")];
+    } else {
+      bases = [specifier];
+    }
+
+    for (const baseCandidate of bases) {
+      for (const extension of EXTENSION_CANDIDATES) {
+        const candidate = `${baseCandidate}${extension}`.replace(/\\/g, "/");
+        if (knownPaths.has(candidate)) {
+          resolved = candidate;
+          break;
+        }
+      }
+      if (resolved) break;
+    }
+
+    // Bare module names (e.g. Python `from payments import handle_request`
+    // for src/payments.py): accept only an unambiguous suffix match.
+    if (!resolved && !specifier.startsWith(".") && !specifier.includes("/")) {
+      const index = buildBareIndex();
+      const matches = new Set<string>();
+      let ambiguous = false;
+      for (const extension of EXTENSION_CANDIDATES) {
+        if (!extension) continue;
+        const key = `${specifier}${extension}`;
+        if (!index.has(key)) continue;
+        const match = index.get(key);
+        if (match === null) {
+          ambiguous = true;
+          break;
+        }
+        if (match) matches.add(match);
+      }
+      if (!ambiguous && matches.size === 1) resolved = [...matches][0];
+    }
+
+    cache.set(cacheKey, resolved);
+    return resolved;
+  };
 }
 
 const CALLABLE_NODE_TYPES = new Set<GraphNodeType>([
@@ -173,6 +227,7 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
     knownPaths.add(file.path);
     parsedByPath.set(file.path, file.parsed);
   }
+  const resolveImport = createImportResolver(knownPaths);
 
   for (const file of input.files) {
     const nodeId = uid("file");
@@ -240,7 +295,7 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
     }
 
     parsed.imports.forEach((specifier) => {
-      const targetPath = resolveImport(file.path, specifier, knownPaths);
+      const targetPath = resolveImport(file.path, specifier);
       if (!targetPath) return;
 
       const targetId = fileNodeMap.get(targetPath);
@@ -289,7 +344,7 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
 
     const importedFilePaths = new Set<string>();
     for (const specifier of parsed.imports) {
-      const targetPath = resolveImport(file.path, specifier, knownPaths);
+      const targetPath = resolveImport(file.path, specifier);
       if (targetPath) importedFilePaths.add(targetPath);
     }
     const bindingByLocal = new Map(parsed.importBindings.map((b) => [b.local, b]));
@@ -298,7 +353,7 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
       const binding = bindingByLocal.get(callee);
       if (binding) {
         if (binding.imported === "default" || binding.imported === "*") return [];
-        const sourcePath = resolveImport(file.path, binding.source, knownPaths);
+        const sourcePath = resolveImport(file.path, binding.source);
         if (!sourcePath) return [];
         return (callablesByName.get(binding.imported) ?? [])
           .filter((c) => c.filePath === sourcePath)

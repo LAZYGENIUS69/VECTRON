@@ -35,7 +35,8 @@
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.esm.json && tsc -p tsconfig.cjs.json && node scripts/postbuild.mjs",
     "test": "vitest run",
-    "bench:50k": "node scripts/bench-50k.mjs"
+    "bench:50k": "node scripts/bench-50k.mjs",
+    "bench:react": "node scripts/bench-react.mjs"
   },
   "dependencies": {
     "@babel/parser": "^7.24.0",
