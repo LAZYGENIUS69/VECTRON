@@ -90,6 +90,10 @@ const MIN_NODE_GAP = 18;
 const CONVERGENCE_SAMPLE_MS = 250;
 const CONVERGENCE_EPSILON = 0.004;
 const CONVERGENCE_K = 16;
+// Above this node count, skip noverlap/polish and slow the worker refresh.
+const NOVERLAP_MAX_NODES = 5000;
+const WORKER_REFRESH_MS = 120;
+const WORKER_REFRESH_LARGE_MS = 450;
 
 /* ═══════════════════════════════════════════════════════════════════
    UTILITY FUNCTIONS
@@ -479,7 +483,6 @@ export default function GraphView2D({
   const [showTests, setShowTests] = useState(false);
   const [lodShowAll, setLodShowAll] = useState(false);
   const [lodPath, setLodPath] = useState<string | null>(null);
-  const [lodBudget, setLodBudget] = useState(15000);
   const [lodWarning, setLodWarning] = useState(false);
   const testNodeCount = useMemo(
     () => data.nodes.filter((node) => isTestOrFixturePath(node.filePath || '')).length,
@@ -488,15 +491,7 @@ export default function GraphView2D({
 
   const effectiveData = useMemo(() => {
     if (!data || !data.nodes || data.nodes.length === 0) return data;
-    if (lodShowAll) {
-      if (data.nodes.length <= lodBudget) return data;
-      const keep = new Set(data.nodes.slice(0, lodBudget).map((n) => n.id));
-      return {
-        nodes: data.nodes.filter((n) => keep.has(n.id)),
-        edges: data.edges.filter((e) => keep.has(e.source) && keep.has(e.target)),
-        crossModuleEdges: data.crossModuleEdges,
-      };
-    }
+    if (lodShowAll) return data;
     if (data.nodes.length <= LARGE_GRAPH_THRESHOLD) return data;
     if (lodPath) {
       const prefix = lodPath;
@@ -504,7 +499,7 @@ export default function GraphView2D({
         const p = (n.filePath || '').replace(/\\/g, '/');
         return p === prefix || p.startsWith(prefix + '/');
       });
-      if (filteredNodes.length > 0 && filteredNodes.length <= Math.max(LARGE_GRAPH_THRESHOLD, lodBudget)) {
+      if (filteredNodes.length > 0 && filteredNodes.length <= LARGE_GRAPH_THRESHOLD) {
         const keep = new Set(filteredNodes.map((n) => n.id));
         return {
           nodes: filteredNodes,
@@ -515,7 +510,7 @@ export default function GraphView2D({
       return lodAggregate(data, lodPath);
     }
     return lodAggregate(data, null);
-  }, [data, lodShowAll, lodPath, lodBudget]);
+  }, [data, lodShowAll, lodPath]);
 
   /* ─── lifecycle ────────────────────────────────────────────────── */
 
@@ -617,11 +612,20 @@ export default function GraphView2D({
       graph,
       (id) => includeTests || !graph.getNodeAttribute(id, 'isTestFixture'),
     );
-    const noverlapIters = visibleGraph.order > 10000 ? 6 : visibleGraph.order > 5000 ? 12 : 26;
-    noverlap.assign(visibleGraph, { maxIterations: noverlapIters, settings: { ratio: 1.18, margin: 8 } });
-    copyPositions(visibleGraph, graph);
+    if (visibleGraph.order <= NOVERLAP_MAX_NODES) {
+      const noverlapIters = visibleGraph.order > 3000 ? 12 : 26;
+      noverlap.assign(visibleGraph, { maxIterations: noverlapIters, settings: { ratio: 1.18, margin: 8 } });
+      copyPositions(visibleGraph, graph);
+    }
 
     onLayoutTimingRef.current?.(Math.round(layoutElapsedRef.current));
+
+    if (visibleGraph.order > NOVERLAP_MAX_NODES) {
+      sigma.refresh();
+      setComputing(false);
+      setLayoutPaused(false);
+      return;
+    }
 
     const polishFrames = visibleGraph.order > 10000 ? 2 : visibleGraph.order > 5000 ? 6 : POLISH_FRAMES;
     let frame = 0;
@@ -1093,10 +1097,11 @@ export default function GraphView2D({
       const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order) };
       const layout = new FA2Layout(layoutGraph, { settings });
       let lastWorkerRefresh = 0;
+      const refreshMs = layoutGraph.order > NOVERLAP_MAX_NODES ? WORKER_REFRESH_LARGE_MS : WORKER_REFRESH_MS;
       (layout as unknown as { worker: Worker }).worker.addEventListener('message', () => {
         copyPositions(layoutGraph, graph);
         const now = performance.now();
-        if (now - lastWorkerRefresh > 120) {
+        if (now - lastWorkerRefresh > refreshMs) {
           sigma.refresh();
           lastWorkerRefresh = now;
         }
@@ -1159,11 +1164,6 @@ export default function GraphView2D({
       )}
       {data.nodes.length > LARGE_GRAPH_THRESHOLD && (
         <div style={{ position: 'absolute', top: 12, right: 14, zIndex: 12, display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}>
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center', background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', borderRadius: 4, padding: '4px 8px' }}>
-            <span style={{ color: 'rgba(228,228,237,0.65)', fontSize: 9, fontFamily: 'monospace' }}>NODE CAP</span>
-            <input type="range" min={5000} max={50000} step={1000} value={lodBudget} onChange={(e) => setLodBudget(Number(e.target.value))} style={{ width: 90 }} />
-            <span style={{ color: '#00D9FF', fontSize: 9, fontFamily: 'monospace' }}>{lodBudget}</span>
-          </div>
           {lodPath && (
             <button type="button" onClick={() => setLodPath(null)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
               BACK (module view)
