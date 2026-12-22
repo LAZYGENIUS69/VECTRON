@@ -69,6 +69,14 @@ export type EdgeConfidence =
 export interface ParsedFieldInfo {
   name: string;
   type?: string;
+  /** Kotlin function-type parameter: implicit receiver type (e.g. CoroutineScope). */
+  functionReceiver?: string;
+  /** True when the parameter type is a function type. */
+  isFunctionType?: boolean;
+  /** Kotlin: parameter has a default value. */
+  hasDefault?: boolean;
+  /** Kotlin: vararg parameter. */
+  isVararg?: boolean;
 }
 
 export interface ParsedMethodInfo {
@@ -123,6 +131,31 @@ export interface ParsedImportDetail {
 
 export type ParsedCallKind = "call" | "new" | "this" | "super" | "reference";
 
+export interface ParsedCallArg {
+  /** Named argument label (`foo(x = 1)`). */
+  name?: string;
+  /** Simple inferred argument type ("Int", "String", "B", "Function"). */
+  type?: string;
+  isLambda?: boolean;
+}
+
+/** Enclosing call whose lambda argument contains a call (implicit receiver). */
+export interface ParsedCallLambdaRef {
+  callee: string;
+  callKind?: ParsedCallKind;
+  receiverKind?: "this" | "super" | "type" | "value" | "expression";
+  receiver?: string;
+  receiverType?: string;
+  receiverRootType?: string;
+  receiverMembers?: string[];
+  receiverRootIsLocal?: boolean;
+  receiverRootIsType?: boolean;
+  receiverCall?: ParsedCall;
+  callerType?: string;
+  argCount?: number;
+  args?: ParsedCallArg[];
+}
+
 export interface ParsedCall {
   /** Caller node key (qualifiedName); null for file-level top-level calls. */
   caller: string | null;
@@ -142,6 +175,13 @@ export interface ParsedCall {
   receiverMembers?: string[];
   receiverRootIsLocal?: boolean;
   receiverRootIsType?: boolean;
+  /** Argument count and simple types, used for overload selection (Kotlin). */
+  argCount?: number;
+  args?: ParsedCallArg[];
+  /** Enclosing calls whose lambda argument contains this call (outermost first). */
+  lambdaRefs?: ParsedCallLambdaRef[];
+  /** Receiver is the result of another call (fluent chains). */
+  receiverCall?: ParsedCall;
 }
 
 export interface ParsedTypeAlias {

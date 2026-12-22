@@ -592,4 +592,269 @@ fun configure() {
     expect(report.warnings.some((w) => w.path === "src/Broken.kt" && w.code === "syntax_error")).toBe(true);
     expect(graph.nodes.some((n) => n.type === "file" && n.filePath === "src/Broken.kt")).toBe(true);
   });
+
+  it("selects overloads by argument count, type and named arguments across files", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/p/A.kt",
+        content: `package p
+fun load(id: Int) {}
+fun greet(name: String, loud: Boolean = false) {}
+`,
+      },
+      {
+        path: "src/p/B.kt",
+        content: `package p
+fun load(id: Int, strict: Boolean) {}
+`,
+      },
+      {
+        path: "src/p/C.kt",
+        content: `package p
+fun load(id: String) {}
+fun greet(count: Int) {}
+`,
+      },
+      {
+        path: "src/p/Caller.kt",
+        content: `package p
+
+class Caller {
+    fun go() {
+        load(1)
+        load(1, true)
+        load("x")
+        greet("ann")
+        greet(count = 1)
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS").filter((e) => e.source.endsWith("Caller.go"));
+    const targets = calls.map((e) => e.target).sort();
+    expect(targets).toEqual([
+      "src/p/A.kt:greet",
+      "src/p/A.kt:load",
+      "src/p/B.kt:load",
+      "src/p/C.kt:greet",
+      "src/p/C.kt:load",
+    ]);
+    expect(calls.every((e) => e.confidence === "same-package")).toBe(true);
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/p/Caller.kt")).toEqual([]);
+  });
+
+  it("matches extra arguments to a vararg parameter and skips the non-vararg overload", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/v/A.kt",
+        content: `package v
+fun pack(xs: String) {}
+`,
+      },
+      {
+        path: "src/v/B.kt",
+        content: `package v
+fun pack(vararg xs: Int) {}
+`,
+      },
+      {
+        path: "src/v/Use.kt",
+        content: `package v
+
+class Use {
+    fun go() {
+        pack(1, 2)
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS").filter((e) => e.source.endsWith("Use.go"));
+    expect(calls.map((e) => e.target)).toEqual(["src/v/B.kt:pack"]);
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/v/Use.kt")).toEqual([]);
+  });
+
+  it("falls back to an imported top-level function when a member overload cannot take the lambda", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/lib/Ops.kt",
+        content: `package lib
+
+fun runWith(context: String, block: () -> Unit) {}
+`,
+      },
+      {
+        path: "src/app/Host.kt",
+        content: `package app
+
+import lib.*
+
+class Host {
+    private fun runWith(context: String, tag: Int) {}
+
+    fun go() {
+        runWith("x") { }
+        runWith("x", 1)
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS").filter((e) => e.source.endsWith("Host.go"));
+    expect(calls.find((e) => e.target.endsWith("Ops.kt:runWith"))?.confidence).toBe("imported-file");
+    expect(calls.find((e) => e.target.endsWith("Host.runWith"))?.confidence).toBe("same-file");
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/app/Host.kt")).toEqual([]);
+  });
+
+  it("picks an applicable extension when the member overload does not match the arguments", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/q/Worker.kt",
+        content: `package q
+
+class Worker {
+    fun run(mode: Int) {}
+}
+
+fun Worker.run(label: String) {}
+`,
+      },
+      {
+        path: "src/q/UseWorker.kt",
+        content: `package q
+
+class UseWorker {
+    fun go(w: Worker) {
+        w.run(1)
+        w.run("fast")
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS").filter((e) => e.source.endsWith("UseWorker.go"));
+    expect(calls.find((e) => e.target.endsWith("Worker.run"))?.confidence).toBe("receiver-type");
+    const ext = calls.find((e) => e.target.endsWith("Worker.kt:Worker.run#2"));
+    expect(ext?.confidence).toBe("same-package");
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/q/UseWorker.kt")).toEqual([]);
+  });
+
+  it("follows fluent-call return types across files", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/p/Client.kt",
+        content: `package p
+
+class Client {
+    fun request(): Response = Response()
+}
+`,
+      },
+      {
+        path: "src/p/Response.kt",
+        content: `package p
+
+class Response {
+    fun parse(): Model = Model()
+}
+`,
+      },
+      {
+        path: "src/p/Model.kt",
+        content: `package p
+
+class Model {
+    fun save() {}
+}
+`,
+      },
+      {
+        path: "src/p/Chain.kt",
+        content: `package p
+
+class Chain {
+    fun go(client: Client) {
+        client.request().parse().save()
+    }
+
+    fun fresh() {
+        Client().request().parse()
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS");
+    expect(calls.find((e) => e.source.endsWith("Chain.go") && e.target.endsWith("Client.request"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Chain.go") && e.target.endsWith("Response.parse"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Chain.go") && e.target.endsWith("Model.save"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Chain.fresh") && e.target.endsWith("Client.request"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Chain.fresh") && e.target.endsWith("Response.parse"))?.confidence).toBe("receiver-type");
+    expect(calls.some((e) => e.source.endsWith("Chain.go") && e.target.endsWith("Model.save") && e.confidence === "supertype")).toBe(false);
+  });
+
+  it("resolves implicit lambda receiver extension calls", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/lib/Coroutines.kt",
+        content: `package lib
+
+class CoroutineScope {
+    fun helper() {}
+}
+
+fun CoroutineScope.launch(block: suspend CoroutineScope.() -> Unit) {}
+fun runBlocking(block: suspend CoroutineScope.() -> Unit) {}
+`,
+      },
+      {
+        path: "src/lib/Tagged.kt",
+        content: `package lib
+
+fun CoroutineScope.launch(tag: Int) {}
+`,
+      },
+      {
+        path: "src/app/Use.kt",
+        content: `package app
+
+import lib.*
+
+class Use {
+    fun go() {
+        runBlocking {
+            launch {
+                helper()
+            }
+            launch(3)
+            launch2()
+        }
+    }
+
+    fun launch2() {}
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS");
+    expect(calls.find((e) => e.source.endsWith("Use.go") && e.target.endsWith("Coroutines.kt:runBlocking"))?.confidence).toBe("imported-file");
+    expect(calls.find((e) => e.source.endsWith("Use.go") && e.target.endsWith("Coroutines.kt:CoroutineScope.launch"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Use.go") && e.target.endsWith("Tagged.kt:CoroutineScope.launch"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Use.go") && e.target.endsWith("CoroutineScope.helper"))?.confidence).toBe("receiver-type");
+    expect(calls.find((e) => e.source.endsWith("Use.go") && e.target.endsWith("Use.launch2"))?.confidence).toBe("same-file");
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/app/Use.kt")).toEqual([]);
+  });
 });

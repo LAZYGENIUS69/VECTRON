@@ -43,7 +43,7 @@ Resolution rules added after hand-verification:
 
 - Kotlin factory functions (`Job()`, `Semaphore()`, `Channel()`) share names with interfaces. A Kotlin `new` call now tries callables in scope before the type, so it points at the factory function when one exists.
 - Functions marked `@Deprecated(level = DeprecationLevel.ERROR)` (for example kotlinx.coroutines `Guidance.kt` helpers) are never call targets; real code cannot call them.
-- Top-level Kotlin extension functions that need an implicit receiver (for example `CoroutineScope.launch`/`async` inside a `runTest`/`supervisorScope` lambda) produce no edge: the lambda receiver type is not tracked, and a bare call is not guessed.
+- Top-level Kotlin extension functions that need an implicit receiver (for example `CoroutineScope.launch`/`async` inside a `runTest`/`supervisorScope` lambda) produce no edge in A4: the lambda receiver type is not tracked, and a bare call is not guessed. (Superseded in PR A5; see the A5 section.)
 - Wildcard package imports (`import com.foo.*`) do not add `IMPORTS` edges to every file in the package (that made 169k edges on kotlinx.coroutines). `IMPORTS` edges are only for concrete imported types/functions and type wildcards (`import com.foo.Outer.*`).
 
 ## Measured results
@@ -68,6 +68,55 @@ Method: deterministic sample of every Nth `CALLS` edge after sorting by source f
 - Kotlin (kotlinx.coroutines, 8,012 edges in the sample set): **104 / 105 correct (99.0%)**. One wrong edge: in `StackTraceRecoveryResumeModeTest`, `withContext(wrapperDispatcher()) { ... }` was resolved to the file's private two-parameter `withContext` helper instead of `kotlinx.coroutines.withContext`; argument-type/overload resolution is not implemented.
 - Note: rows that call overloaded functions point at the shared function node (method key ignores parameters).
 
+## PR A5 — Kotlin precision
+
+Branch: `feat/a5-kotlin-precision`. Scope: choose overloads by argument count and type, follow fluent-call return types across files, and resolve bare extension calls through an implicit lambda receiver (`CoroutineScope.launch`/`async`).
+
+### Changes
+
+- Parser (`kotlin-ts.ts`, `types.ts`): `ParsedCall` now carries `argCount`, structured `args` (`name`, simple `type`, `isLambda`), `lambdaRefs` (enclosing calls whose lambda contains this call), and `receiverCall` for a call used as a receiver. Trailing-lambda calls (`call_expression(call_expression, annotated_lambda)`) are flattened into one call record. Parameters carry `isFunctionType`, `functionReceiver`, `hasDefault` and `isVararg`; default values and `vararg` may be sibling tokens of the `parameter` node in `function_value_parameters` and are read from both places. Fluent receivers keep `kind: "call"` plus the inner call record.
+- Resolver (`lang-resolve.ts`):
+  - `scoreOverload` binds positional, named and trailing-lambda arguments to parameters. A trailing lambda binds to the last function-type parameter; it cannot fill a non-function parameter. Arity must fit required parameters; defaults and varargs allow shorter or longer lists. Scores prefer exact types (subtypes via the type index), `Any`/`Object`, and numeric widening (for example `Int` to `Long`). Built-in type mismatches reject the overload.
+  - Functions are grouped under one key, so every overload is scored. `pickOverloadTargets` keeps the best-scoring compatible targets across candidate targets and falls back to name-based targets only when no signature can be scored or fits. Overloads still share one graph node key, so the chosen edge points at the shared overload node; the target line can be any overload of that scope.
+  - Bare calls inside a class skip a member scope only when none of its overloads fits, then use imported/package/wildcard/extension candidates. The nearest incompatible member stays as a name fallback when nothing else fits (preserves recall for Java SAM/typealias parameters). `findMembers` can skip an incompatible overload in a supertype so a deeper supertype overload matches (for example zero-argument `JobSupport.start()` instead of `AbstractCoroutine.start(start, receiver, block)`). A call receiver (`a().b()`) resolves the inner call first and uses its declared return type, including a return type declared in another file; extension calls are tried when no member overload fits (`andExtension`), and an incompatible extension does not replace a member name fallback.
+  - A bare call inside a lambda looks at the enclosing call's last function-type parameter. If that parameter has a function receiver type (for example `suspend CoroutineScope.() -> Unit`), the receiver type is resolved and a bare call resolves to extension functions on that type (or its supertypes), using the same overload scoring. A bare member of the receiver type wins when it fits.
+- Tests (`lang-treesitter.test.ts`): 6 new Kotlin golden tests cover overloads across files and usages (arity, types, named arguments, defaults), vararg matching, fluent-call return types across files (including `Client().request().parse()`), implicit lambda receiver extension calls with overload choice, member-vs-extension fallback, and member-vs-imported top-level fallback when a trailing lambda cannot fill a member parameter. Parser-core suite: 36 / 36 pass.
+
+### Benchmark (A4 code vs A5 code, same snapshot)
+
+The A4 commit (`4cd8570`) and the A5 branch were both built and run with the same script on the same `kotlinx.coroutines` master snapshot (1,418 repo files, 1,127 parsed source files, 4.11 MB of parsed Kotlin/Java/Python source), single Node process, WASM preloaded before timing:
+
+| Metric | A4 | A5 | Delta |
+| --- | --- | --- | --- |
+| Parse | 1,660 ms | 1,795 ms | +135 ms |
+| Resolve | 311 ms | 652 ms | +341 ms |
+| Total | 1,971 ms | 2,447 ms | +476 ms |
+| Nodes | 9,453 | 9,453 | 0 |
+| Edges | 17,997 | 18,765 | +768 |
+| CALLS | 8,339 | 9,107 | +768 |
+| Ambiguous calls | 816 | 1,196 | +380 |
+| Warnings | 19 | 19 | 0 |
+| RSS / heap | 127 / 36 MB | 137 / 46 MB | +10 / +10 MB |
+
+Parse time varies by about ±100 ms between runs; resolve time rose by about 0.24–0.34 s. Confidence mix changed from exact 96, same-file 2,289, same-package 1,990, receiver-type 1,070, supertype 313, imported-file 2,576, none 5 to exact 97, same-file 2,288, same-package 2,034, receiver-type 1,693, supertype 314, imported-file 2,676, none 5. Other edge kinds are unchanged: IMPORTS 285, EXTENDS 314, IMPLEMENTS 193, OVERRIDES 545. The 5 `none` edges are Python generic-resolver edges; Kotlin edges number 9,107.
+
+- Ambiguous calls increase because calls that previously produced no edge (implicit lambda receivers and fluent receivers) now resolve and can match two or more overloads. Top names: `runBlocking` 175 (unchanged; expect/actual platform declarations), `collect` 14 to 63, `launch` 68 to 52. Ambiguous calls still emit no edge.
+
+### Accuracy (hand-verified)
+
+Method: deterministic sample of every 87th Kotlin-to-Kotlin `CALLS` edge after sorting by source file, caller key, target file, target key (9,076 edges, 105 rows). Each row was checked against the source for receiver type, scope and target declaration.
+
+- **105 / 105 correct (100%)**. The A4 wrong edge (`withContext(wrapperDispatcher())` resolved to the file's private two-parameter helper) now resolves to `kotlinx.coroutines.withContext` in `Builders.common.kt`.
+- Hand verification during A5 also found and fixed: a member `WorkQueue.trySteal(2 params)` shadowing the same-package one-argument extension in `WorkQueueStressTest` (now resolves to `WorkQueueTest.kt:WorkQueue.trySteal`), and inherited `start()` resolving to `AbstractCoroutine.start(3 params)` instead of `JobSupport.start()`.
+- Approximations counted as correct: overloaded functions share one graph node key, so the target line can be any overload in that scope while the symbol is correct (for example `delay`, `withTimeout`, `withTimeoutOrNull`, `flowOf`, `CompletableDeferred`); calls to an object's `operator fun invoke` point at the object node; calls in property initializers are attributed to the file/class node; typealias SAM parameters such as `CompletionHandler` are not treated as function types, so member resolution falls back to the interface member by name.
+
+### Remaining gaps
+
+- Return type is propagated for call chains, declared receivers and inferred constructor calls; `val x = someCall()` from another file does not assign a type to `x` for later `x.m()`, and generic type arguments are not substituted in return types.
+- Lambda receivers come from the last function-type parameter of the enclosing call. Lambdas stored in variables, function references, overload sets where the lambda parameter is itself overloaded, and typealias/SAM function types are not modeled precisely.
+- Smart casts beyond `as`/`is`, generic constraints, and overloads split across expect/actual platform files remain approximate. Shared overload node keys limit per-overload graph targets.
+- Kotlin grammar gaps from A4 are unchanged (19 warnings on the benchmark snapshot).
+
 ## Known Kotlin grammar gaps
 
 - `@tree-sitter-grammars/tree-sitter-kotlin` 1.1.0 reports `ERROR` nodes on some valid code: generic calls such as `assertFailsWith<X> { ... }`, annotated secondary constructors (`@PublishedApi internal constructor`), some `expect`/`actual` declarations. The file gets a `syntax_error` warning; declarations outside the error region are still indexed.
@@ -83,8 +132,7 @@ Benchmark on `psf/requests` (37 `.py` files) and `django/django` (2,943 `.py` fi
 
 ## Left out / next
 
-- Full overload resolution by argument types/arity and cross-file fluent-call return-type chains.
-- Top-level Kotlin extension calls that rely on an implicit lambda receiver (`CoroutineScope.launch`/`async` in `runBlocking`/`runTest` lambdas); no edge is emitted.
+- Local-variable type propagation from cross-file call results, generic return-type substitution, and lambda/SAM typealias modeling (see A5 remaining gaps).
 - Kotlin grammar gaps listed above; a newer grammar or a preprocessing pass for `expect`/`actual` and annotated constructors.
 - Gradle module boundary mapping (`settings.gradle(.kts)`) and annotation-processor/DI edges.
 - Python migration (data above) and further Java/Kotlin recall work (method references to external types, smart casts beyond `as`/`is`).
