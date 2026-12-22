@@ -1,7 +1,7 @@
 // Shared types used by both client components and (mirrored from) server.
 
 export type NodeKind = 'file' | 'function';
-export type EdgeKind = 'IMPORTS' | 'CALLS' | 'CONTAINS' | 'DEFINES' | 'EXTENDS' | 'DOCUMENTS';
+export type EdgeKind = 'IMPORTS' | 'CALLS' | 'CONTAINS' | 'DEFINES' | 'EXTENDS' | 'IMPLEMENTS' | 'OVERRIDES' | 'DOCUMENTS';
 
 export interface GraphNode {
     id: string;
@@ -30,6 +30,7 @@ export interface GraphNode {
     endLine?: number;
     centrality: number;   // degree centrality 0–1
     module: string;       // top-level folder for color grouping
+    qualifiedName?: string; // unique key inside the file (nested types, methods)
 }
 
 export interface GraphEdge {
@@ -38,6 +39,7 @@ export interface GraphEdge {
     target: string;
     kind: EdgeKind;
     weight?: number;
+    confidence?: string;
 }
 
 export interface GraphData {

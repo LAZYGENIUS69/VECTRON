@@ -27,6 +27,11 @@
       "types": "./dist/esm/graph-assemble.d.ts",
       "import": "./dist/esm/graph-assemble.js",
       "require": "./dist/cjs/graph-assemble.js"
+    },
+    "./treesitter": {
+      "types": "./dist/esm/treesitter.d.ts",
+      "import": "./dist/esm/treesitter.js",
+      "require": "./dist/cjs/treesitter.js"
     }
   },
   "files": [
@@ -41,7 +46,10 @@
   "dependencies": {
     "@babel/parser": "^7.24.0",
     "@babel/traverse": "^7.24.0",
-    "@babel/types": "^7.24.0"
+    "@babel/types": "^7.24.0",
+    "@tree-sitter-grammars/tree-sitter-kotlin": "^1.1.0",
+    "tree-sitter-java": "^0.23.5",
+    "web-tree-sitter": "^0.27.3"
   },
   "devDependencies": {
     "@types/babel__traverse": "^7.20.5",

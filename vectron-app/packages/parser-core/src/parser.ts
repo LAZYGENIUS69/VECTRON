@@ -8,7 +8,10 @@ import * as t from "@babel/types";
 const traverse: typeof traverseImport =
   (traverseImport as unknown as { default?: typeof traverseImport }).default ?? traverseImport;
 import { utf8ByteLength } from "./classify.js";
+import { parseJavaWithTreeSitter } from "./java-ts.js";
+import { parseKotlinWithTreeSitter } from "./kotlin-ts.js";
 import { basename, extname, normalizeRepoPath } from "./path.js";
+import { getLoadedParser, getTreeSitterFailure } from "./treesitter.js";
 import type {
   ImportBinding,
   ParsedFile,
@@ -803,8 +806,18 @@ export function scanImportsOnly(filePath: string, content: string): ParsedFile {
     }
   }
 
+  // Java / Kotlin imports (the file is too large for a full parse).
+  const lowerPath = filePath.toLowerCase();
+  if (lowerPath.endsWith(".java") || lowerPath.endsWith(".kt") || lowerPath.endsWith(".kts")) {
+    const langImport = /^[ \t]*import[ \t]+(?:static[ \t]+)?([\w.$]+?)(\.\*)?[ \t]*;?[ \t]*\r?$/gm;
+    let langMatch: RegExpExecArray | null;
+    while ((langMatch = langImport.exec(content)) !== null) {
+      addUnique(parsed.imports, seenImports, langMatch[1]);
+    }
+  }
+
   // Best-effort bindings for `import { a as b } from "x"`.
-  const namedImport = /\bimport\s*\{([^}\n]*)\}\s*from\s*["']([^"'\n]+)["']/g;
+  const namedImport = /\bimport\s*\{([^}\n]*)\}\s*from\s+["']([^"'\n]+)["']/g;
   let named: RegExpExecArray | null;
   while ((named = namedImport.exec(content)) !== null) {
     for (const part of named[1].split(",")) {
@@ -828,6 +841,60 @@ function isOverAstThreshold(content: string, maxParseBytes: number): boolean {
   // UTF-8 bytes are never fewer than UTF-16 code units.
   if (content.length > maxParseBytes) return true;
   return utf8ByteLength(content) > maxParseBytes;
+}
+
+/**
+ * Java/Kotlin dispatch: use tree-sitter when its grammar is loaded in this
+ * worker; otherwise (or when parsing throws) run the old line parser and keep
+ * a visible warning on the file.
+ */
+function parseLangWithTreeSitterOrFallback(
+  filePath: string,
+  content: string,
+  language: "java" | "kotlin",
+): ParsedFile {
+  const lineParser = language === "java" ? parseJavaFile : parseKotlinFile;
+  const parser = getLoadedParser(language);
+  if (!parser) {
+    const parsed = lineParser(filePath, content);
+    const failure = getTreeSitterFailure(language);
+    parsed.warnings = [
+      ...(parsed.warnings ?? []),
+      failure
+        ? {
+            code: "tree_sitter_init_failed",
+            message: `${language} grammar failed to load (${failure}); line parser used`,
+          }
+        : {
+            code: "tree_sitter_unavailable",
+            message: `${language} grammar is not loaded; line parser used`,
+          },
+    ];
+    return parsed;
+  }
+  try {
+    const parsed =
+      language === "java"
+        ? parseJavaWithTreeSitter(filePath, content, parser)
+        : parseKotlinWithTreeSitter(filePath, content, parser);
+    if (parsed.parsed) return parsed;
+    const line = lineParser(filePath, content);
+    line.warnings = [
+      ...(parsed.warnings ?? []),
+      { code: "tree_sitter_parse_failed", message: `${language} parse failed; line parser used` },
+    ];
+    return line;
+  } catch (error) {
+    const line = lineParser(filePath, content);
+    line.warnings = [
+      ...(line.warnings ?? []),
+      {
+        code: "tree_sitter_parse_failed",
+        message: `${language} parse failed (${error instanceof Error ? error.message : String(error)}); line parser used`,
+      },
+    ];
+    return line;
+  }
 }
 
 export function parseFile(
@@ -857,12 +924,14 @@ export function parseFile(
 
     // Java
     if (ext === ".java") {
-      return parseJavaFile(normalizedPath, content);
+      if (isOverAstThreshold(content, maxParseBytes)) return scanImportsOnly(normalizedPath, content);
+      return parseLangWithTreeSitterOrFallback(normalizedPath, content, "java");
     }
 
     // Kotlin
     if (ext === ".kt" || ext === ".kts") {
-      return parseKotlinFile(normalizedPath, content);
+      if (isOverAstThreshold(content, maxParseBytes)) return scanImportsOnly(normalizedPath, content);
+      return parseLangWithTreeSitterOrFallback(normalizedPath, content, "kotlin");
     }
 
     // Android XML (layouts, manifests, resources, navigation)

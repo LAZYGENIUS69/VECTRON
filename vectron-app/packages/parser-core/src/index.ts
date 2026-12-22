@@ -6,9 +6,20 @@ export {
   type BuildGraphOptions,
   type BuildGraphResult,
   type IngestReport,
+  type IngestWarning,
   type ParsedGraphFile,
   type ParsedGraphInput,
 } from "./graph-builder.js";
+export {
+  detectTreeSitterLanguages,
+  disposeTreeSitter,
+  ensureGrammar,
+  getTreeSitterFailure,
+  initTreeSitter,
+  isTreeSitterConfigured,
+  type TreeSitterAssets,
+  type TreeSitterLanguageName,
+} from "./treesitter.js";
 export {
   DEFAULT_MAX_PARSE_BYTES,
   TOO_LARGE_FOR_AST_REASON,
@@ -40,6 +51,7 @@ export {
   normalizeRepoPath,
 } from "./path.js";
 export type {
+  EdgeConfidence,
   EdgeKind,
   GraphData,
   GraphEdge,
@@ -47,11 +59,17 @@ export type {
   GraphNodeType,
   ImportBinding,
   NodeKind,
+  ParsedCall,
   ParsedFile,
   ParsedFileNodeType,
+  ParsedImportDetail,
+  ParsedMethodInfo,
   ParsedNode,
   ParsedNodeEdgeKind,
   ParsedNodeType,
+  ParsedTypeInfo,
+  ParsedTypeKind,
+  ParsedWarning,
   SkippedFile,
   SkipReason,
   SourceFile,

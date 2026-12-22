@@ -8,6 +8,10 @@ export default defineConfig({
     // So Vite should be served from root in both dev + prod.
     base: '/',
     plugins: [react()],
+    // ES-format workers so dynamic import() (tree-sitter WASM) works in the build.
+    worker: {
+        format: 'es',
+    },
     // Browser workers have no Node `process`. Babel reads these env flags at load time.
     define: {
         'process.env.BABEL_TYPES_8_BREAKING': 'false',

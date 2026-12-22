@@ -65,6 +65,8 @@ export default function App() {
         IMPORTS: true,
         CALLS: true,
         EXTENDS: true,
+        IMPLEMENTS: true,
+        OVERRIDES: true,
         CONTAINS: false,
         DOCUMENTS: true,
     });
