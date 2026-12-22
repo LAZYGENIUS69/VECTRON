@@ -13,7 +13,8 @@ type LoadingMode = 'zip' | 'github' | null;
 
 const EXAMPLE_REPOS = [
     'google/gson',
-    'expressjs/express',
+    'facebook/react',
+    'sindresorhus/got',
     'microsoft/typescript',
 ] as const;
 
