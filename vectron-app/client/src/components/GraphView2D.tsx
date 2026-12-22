@@ -59,6 +59,8 @@ const LINK_VISUALS: Record<string, { hue: string; opacity: string; width: number
   IMPORTS:  { hue: '#3b82f6', opacity: '44', width: 0.5 },
   CALLS:    { hue: '#8b5cf6', opacity: '33', width: 0.5 },
   EXTENDS:  { hue: '#f97316', opacity: '44', width: 0.7 },
+  IMPLEMENTS:{ hue: '#ec4899', opacity: '44', width: 0.7 },
+  OVERRIDES:{ hue: '#eab308', opacity: '44', width: 0.6 },
   _fallback:{ hue: '#475569', opacity: '22', width: 0.4 },
 };
 
@@ -77,6 +79,8 @@ const EDGE_LEGEND = [
   { hue: '#3b82f6', tag: 'IMPORTS' },
   { hue: '#8b5cf6', tag: 'CALLS' },
   { hue: '#f97316', tag: 'EXTENDS' },
+  { hue: '#ec4899', tag: 'IMPLEMENTS' },
+  { hue: '#eab308', tag: 'OVERRIDES' },
   { hue: '#94a3b8', tag: 'DOCUMENTS' },
 ];
 

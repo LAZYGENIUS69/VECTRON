@@ -29,7 +29,7 @@ const NODE_TYPE_COLORS: Record<GraphNode['type'], string> = {
     doc: '#888888',
 };
 
-const DEPENDENCY_EDGE_KINDS = new Set(['CALLS', 'IMPORTS', 'EXTENDS']);
+const DEPENDENCY_EDGE_KINDS = new Set(['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'OVERRIDES']);
 const RISK_COLORS: Record<RiskStatus, string> = {
     LOW: '#30D158',
     MEDIUM: '#FFD600',

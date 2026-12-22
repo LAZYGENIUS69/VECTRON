@@ -2,6 +2,7 @@ import type {
   AmbiguousCall,
   BuildGraphResult,
   GraphData,
+  IngestWarning,
   ParsedGraphFile,
   ParsedGraphInput,
   SkippedFile,
@@ -12,6 +13,7 @@ export type {
   AmbiguousCall,
   BuildGraphResult,
   GraphData,
+  IngestWarning,
   ParsedGraphFile,
   ParsedGraphInput,
   SkippedFile,
@@ -44,6 +46,7 @@ export interface IngestReport {
   skipped: SkippedFile[];
   tooLargeForAst: { path: string; bytes: number }[];
   ambiguousCalls: AmbiguousCall[];
+  warnings: IngestWarning[];
   timings?: IngestTimings;
 }
 

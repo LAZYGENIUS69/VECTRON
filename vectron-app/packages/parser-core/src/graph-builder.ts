@@ -8,6 +8,7 @@ export type {
   AmbiguousCall,
   BuildGraphResult,
   IngestReport,
+  IngestWarning,
   ParsedGraphFile,
   ParsedGraphInput,
 } from "./graph-assemble.js";

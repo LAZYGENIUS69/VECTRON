@@ -24,6 +24,8 @@ const EDGE_TYPES = [
     { id: 'IMPORTS', label: 'IMPORTS' },
     { id: 'CALLS', label: 'CALLS' },
     { id: 'EXTENDS', label: 'EXTENDS' },
+    { id: 'IMPLEMENTS', label: 'IMPLEMENTS' },
+    { id: 'OVERRIDES', label: 'OVERRIDES' },
     { id: 'CONTAINS', label: 'CONTAINS' },
     { id: 'DOCUMENTS', label: 'DOCUMENTS' },
 ];

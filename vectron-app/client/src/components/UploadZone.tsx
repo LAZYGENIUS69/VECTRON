@@ -12,7 +12,7 @@ type UploadMode = 'zip' | 'github';
 type LoadingMode = 'zip' | 'github' | null;
 
 const EXAMPLE_REPOS = [
-    'facebook/react',
+    'google/gson',
     'expressjs/express',
     'microsoft/typescript',
 ] as const;

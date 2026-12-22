@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { IngestReport } from '../lib/ingest/protocol';
 
-type ReportTab = 'skipped' | 'ambiguous' | 'large';
+type ReportTab = 'skipped' | 'ambiguous' | 'large' | 'warnings';
 
 const MAX_ROWS = 300;
 
@@ -57,6 +57,7 @@ export default function IndexReportPanel({ report, onClose }: { report: IngestRe
                 <span>{report.parsedFiles} parsed</span>
                 <span>{report.skippedFiles} skipped</span>
                 <span>{report.ambiguousCalls.length} ambiguous calls</span>
+                {report.warnings.length > 0 && <span>{report.warnings.length} warnings</span>}
             </div>
 
             <div className="index-report-stats" aria-label="Phase timings">
@@ -86,6 +87,13 @@ export default function IndexReportPanel({ report, onClose }: { report: IngestRe
                     onClick={() => setTab('large')}
                 >
                     Large ({report.tooLargeForAst.length})
+                </button>
+                <button
+                    type="button"
+                    className={`index-report-tab ${tab === 'warnings' ? 'active' : ''}`}
+                    onClick={() => setTab('warnings')}
+                >
+                    Warnings ({report.warnings.length})
                 </button>
             </div>
 
@@ -152,6 +160,25 @@ export default function IndexReportPanel({ report, onClose }: { report: IngestRe
                         )}
                         {report.tooLargeForAst.length > MAX_ROWS && (
                             <div className="index-report-more">+ {report.tooLargeForAst.length - MAX_ROWS} more files</div>
+                        )}
+                    </>
+                )}
+
+                {tab === 'warnings' && (
+                    <>
+                        {report.warnings.length === 0 ? (
+                            <div className="index-report-empty">No parse warnings.</div>
+                        ) : (
+                            report.warnings.slice(0, MAX_ROWS).map((item, index) => (
+                                <div key={`${item.path}:${item.code}:${index}`} className="index-report-row">
+                                    <span className="index-report-row-path" title={item.path}>{item.path}</span>
+                                    <span className="index-report-row-meta">{item.code}{item.line ? ` L${item.line}` : ''}</span>
+                                    <span className="index-report-row-meta" title={item.message}>{item.message}</span>
+                                </div>
+                            ))
+                        )}
+                        {report.warnings.length > MAX_ROWS && (
+                            <div className="index-report-more">+ {report.warnings.length - MAX_ROWS} more warnings</div>
                         )}
                     </>
                 )}

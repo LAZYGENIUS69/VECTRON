@@ -160,6 +160,8 @@ export default function QueryPanel({
         IMPORTS: true,
         CALLS: true,
         EXTENDS: true,
+        IMPLEMENTS: true,
+        OVERRIDES: true,
         CONTAINS: true,
         DOCUMENTS: true,
     }), []);

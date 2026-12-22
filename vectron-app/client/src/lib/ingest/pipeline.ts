@@ -237,6 +237,7 @@ export async function ingestZip(file: File, options: IngestOptions = {}): Promis
         skipped: report.skipped,
         tooLargeForAst: report.tooLargeForAst,
         ambiguousCalls: report.ambiguousCalls,
+        warnings: report.warnings ?? [],
         timings: { parseMs, resolveMs },
       },
     };

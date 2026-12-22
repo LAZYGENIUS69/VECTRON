@@ -1,5 +1,7 @@
+import { resolveLanguageFiles } from "./lang-resolve.js";
 import { basename, dirname, extractModule, joinPath } from "./path.js";
 import type {
+  EdgeConfidence,
   EdgeKind,
   GraphData,
   GraphEdge,
@@ -34,6 +36,13 @@ export interface AmbiguousCall {
   candidates: number;
 }
 
+export interface IngestWarning {
+  path: string;
+  code: string;
+  message: string;
+  line?: number;
+}
+
 export interface IngestReport {
   /** Total files passed to the builder. */
   totalFiles: number;
@@ -47,6 +56,8 @@ export interface IngestReport {
   tooLargeForAst: { path: string; bytes: number }[];
   /** Calls with no import scope and several same-named targets: no edge emitted. */
   ambiguousCalls: AmbiguousCall[];
+  /** Parse warnings (syntax errors, line-parser fallback, ...). */
+  warnings: IngestWarning[];
 }
 
 export interface BuildGraphResult {
@@ -250,6 +261,9 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
   const callablesByName = new Map<string, { id: string; filePath: string }[]>();
   // "filePath\0name" -> node id, for per-caller attribution
   const nodeIdByFileAndName = new Map<string, string>();
+  // "filePath\0qualifiedName" -> node id, for tree-sitter Java/Kotlin files
+  const nodeIdByKey = new Map<string, string>();
+  const warnings: IngestWarning[] = [];
 
   for (const file of input.files) {
     const parsed = parsedByPath.get(file.path);
@@ -258,6 +272,15 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
     const fileNodeId = fileNodeMap.get(file.path)!;
     // Same module as the file node, without scanning the whole nodes array.
     const mod = extractModule(file.path);
+    const isLangFile = Boolean(parsed.language && parsed.calls);
+    for (const warning of parsed.warnings ?? []) {
+      warnings.push({
+        path: file.path,
+        code: warning.code,
+        message: warning.message,
+        ...(warning.line !== undefined ? { line: warning.line } : {}),
+      });
+    }
 
     for (const parsedNode of parsed.nodes) {
       const nodeId = uid("node");
@@ -271,10 +294,13 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
         endLine: parsedNode.endLine,
         centrality: 0,
         module: mod,
+        ...(parsedNode.qualifiedName ? { qualifiedName: parsedNode.qualifiedName } : {}),
       });
 
       if (parsedNode.type !== "import") {
-        nodeIdByFileAndName.set(`${file.path}\0${parsedNode.name}`, nodeId);
+        const nodeKey = parsedNode.qualifiedName ?? parsedNode.name;
+        if (isLangFile) nodeIdByKey.set(`${file.path}\0${nodeKey}`, nodeId);
+        else nodeIdByFileAndName.set(`${file.path}\0${parsedNode.name}`, nodeId);
       }
 
       if (CALLABLE_NODE_TYPES.has(parsedNode.type)) {
@@ -294,20 +320,22 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
       }
     }
 
-    parsed.imports.forEach((specifier) => {
-      const targetPath = resolveImport(file.path, specifier);
-      if (!targetPath) return;
+    if (!isLangFile) {
+      parsed.imports.forEach((specifier) => {
+        const targetPath = resolveImport(file.path, specifier);
+        if (!targetPath) return;
 
-      const targetId = fileNodeMap.get(targetPath);
-      if (!targetId || targetId === fileNodeId) return;
+        const targetId = fileNodeMap.get(targetPath);
+        if (!targetId || targetId === fileNodeId) return;
 
-      edges.push({
-        id: uid("e"),
-        source: fileNodeId,
-        target: targetId,
-        kind: "IMPORTS",
+        edges.push({
+          id: uid("e"),
+          source: fileNodeId,
+          target: targetId,
+          kind: "IMPORTS",
+        });
       });
-    });
+    }
   }
 
   // CALLS edges, resolved by scope rather than by name alone.
@@ -337,9 +365,65 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
   const ambiguousSeen = new Set<string>();
   const ambiguousCalls: AmbiguousCall[] = [];
 
+  // Java/Kotlin: resolve precise call records project-wide.
+  const languageFiles = input.files.filter(
+    (file): file is ParsedGraphFile & { parsed: ParsedFile } => Boolean(file.parsed?.language && file.parsed.calls),
+  );
+  if (languageFiles.length) {
+    const langEdges = new Map<string, GraphEdge>();
+    const confidenceRank: Record<EdgeConfidence, number> = {
+      exact: 6,
+      "same-file": 5,
+      "same-package": 4,
+      "receiver-type": 3,
+      supertype: 2,
+      "imported-file": 1,
+      "unique-global": 0,
+    };
+    const addLangEdge = (sourceId: string, targetId: string, kind: EdgeKind, confidence?: EdgeConfidence) => {
+      if (sourceId === targetId) return;
+      const key = `${sourceId}\0${targetId}\0${kind}`;
+      const existing = langEdges.get(key);
+      if (existing) {
+        if (
+          kind === "CALLS" &&
+          confidence &&
+          existing.confidence &&
+          confidenceRank[confidence] > confidenceRank[existing.confidence]
+        ) {
+          existing.confidence = confidence;
+        }
+        return;
+      }
+      const edge: GraphEdge = {
+        id: uid("e"),
+        source: sourceId,
+        target: targetId,
+        kind,
+        ...(confidence ? { confidence } : {}),
+      };
+      langEdges.set(key, edge);
+      edges.push(edge);
+    };
+    resolveLanguageFiles({
+      files: languageFiles.map((file) => ({ path: file.path, parsed: file.parsed })),
+      resolveImport,
+      fileNodeId: (path) => fileNodeMap.get(path),
+      nodeIdFor: (path, key) => nodeIdByKey.get(`${path}\0${key}`),
+      addEdge: addLangEdge,
+      addAmbiguous: (file, callee, candidates) => {
+        const key = `${file}\0${callee}`;
+        if (ambiguousSeen.has(key)) return;
+        ambiguousSeen.add(key);
+        ambiguousCalls.push({ file, callee, candidates });
+      },
+    });
+  }
+
   for (const file of input.files) {
     const parsed = parsedByPath.get(file.path);
     if (!parsed) continue;
+    if (parsed.language && parsed.calls) continue;
     const fileNodeId = fileNodeMap.get(file.path)!;
 
     const importedFilePaths = new Set<string>();
@@ -448,6 +532,7 @@ export function buildGraphFromParsed(input: ParsedGraphInput): BuildGraphResult 
     skipped: input.skipped,
     tooLargeForAst: input.tooLargeForAst,
     ambiguousCalls,
+    warnings,
   };
 
   return { graph: { nodes, edges, crossModuleEdges }, report };
