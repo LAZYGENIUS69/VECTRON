@@ -857,4 +857,82 @@ class Use {
     expect(calls.find((e) => e.source.endsWith("Use.go") && e.target.endsWith("Use.launch2"))?.confidence).toBe("same-file");
     expect(report.ambiguousCalls.filter((a) => a.file === "src/app/Use.kt")).toEqual([]);
   });
+
+  it("skips an incompatible superclass overload and uses a deeper supertype overload", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/s/Root.kt",
+        content: `package s
+
+open class Root {
+    fun start(): Boolean = true
+}
+`,
+      },
+      {
+        path: "src/s/Mid.kt",
+        content: `package s
+
+open class Mid : Root() {
+    fun start(tag: String) {}
+}
+`,
+      },
+      {
+        path: "src/s/Leaf.kt",
+        content: `package s
+
+class Leaf : Mid() {
+    fun go() {
+        start()
+        start("now")
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS").filter((e) => e.source.endsWith("Leaf.go"));
+    expect(calls.find((e) => e.target.endsWith("Root.kt:Root.start"))?.confidence).toBe("supertype");
+    expect(calls.find((e) => e.target.endsWith("Mid.kt:Mid.start"))?.confidence).toBe("supertype");
+    expect(calls.some((e) => e.target.endsWith("Mid.kt:Mid.start") && e.confidence !== "supertype")).toBe(false);
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/s/Leaf.kt")).toEqual([]);
+  });
+
+  it("keeps the member fallback when an extension overload also cannot take the arguments", () => {
+    const files: SourceFile[] = [
+      {
+        path: "src/m/Flow.kt",
+        content: `package m
+
+class Handler
+
+interface Job {
+    fun invoke(handler: Handler)
+    fun invoke(onDone: Boolean = false, handler: Handler)
+}
+
+fun Job.invoke(special: String, handler: (Int) -> Unit) {}
+`,
+      },
+      {
+        path: "src/m/Worker.kt",
+        content: `package m
+
+class Worker {
+    fun run(job: Job) {
+        job.invoke(onDone = true) { }
+    }
+}
+`,
+      },
+    ];
+    const { graph, report } = buildGraphWithReport(files);
+    expect(report.warnings).toEqual([]);
+    const calls = edgesOf(graph, "CALLS").filter((e) => e.source.endsWith("Worker.run"));
+    expect(calls.find((e) => e.target.endsWith("Flow.kt:Job.invoke"))?.confidence).toBe("receiver-type");
+    expect(calls.some((e) => e.target.endsWith("Job.invoke#2"))).toBe(false);
+    expect(report.ambiguousCalls.filter((a) => a.file === "src/m/Worker.kt")).toEqual([]);
+  });
 });
