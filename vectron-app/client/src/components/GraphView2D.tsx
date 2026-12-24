@@ -85,7 +85,7 @@ const EDGE_LEGEND = [
 ];
 
 const POLISH_FRAMES = 18;
-const LARGE_GRAPH_THRESHOLD = 15000;
+const SPREAD_NODE_THRESHOLD = 5000;
 const FAR_NODE_RADIUS = 460;
 const BALANCED_RADIUS = 330;
 const ISOLATED_RADIUS = 120;
@@ -329,83 +329,6 @@ function gentlyShapeGraph(graph: Graph, strength = 0.12, includeNode?: (nodeId: 
    COMPONENT
    ═══════════════════════════════════════════════════════════════════ */
 
-/* ═══════════════════════════════════════════════════════════════════
-   LOD — module aggregation helpers (huge-graph mode)
-   ═══════════════════════════════════════════════════════════════════ */
-
-function lodDirOf(filePath: string): string {
-  const parts = (filePath || '').replace(/\\/g, '/').split('/');
-  parts.pop();
-  return parts.filter(Boolean).join('/');
-}
-
-function lodAdaptiveDepth(dirs: string[], target = 300): number {
-  let bestDepth = 1;
-  let bestDiff = Infinity;
-  for (let d = 1; d <= 6; d++) {
-    const set = new Set(dirs.map((dir) => {
-      const segs = dir.split('/').filter(Boolean);
-      return segs.slice(0, d).join('/') || 'root';
-    }));
-    const diff = Math.abs(set.size - target);
-    if (diff < bestDiff) { bestDiff = diff; bestDepth = d; }
-  }
-  return bestDepth;
-}
-
-function lodAggregate(data: GraphData, pathPrefix: string | null): GraphData {
-  const prefix = pathPrefix ? pathPrefix.replace(/\\/g, '/').replace(/\/$/, '') : null;
-  const nodes = prefix
-    ? data.nodes.filter((n) => {
-        const p = (n.filePath || '').replace(/\\/g, '/');
-        return p === prefix || p.startsWith(prefix + '/');
-      })
-    : data.nodes;
-  if (nodes.length === 0) return { nodes: [], edges: [], crossModuleEdges: 0 };
-  const dirs = nodes.map((n) => lodDirOf(n.filePath));
-  const depth = lodAdaptiveDepth(dirs);
-  const moduleKey = (dir: string) => {
-    const segs = dir.split('/').filter(Boolean);
-    const d = Math.min(depth, Math.max(1, segs.length));
-    return segs.slice(0, d).join('/') || 'root';
-  };
-  const nodeToMod = new Map<string, string>();
-  nodes.forEach((n) => nodeToMod.set(n.id, moduleKey(lodDirOf(n.filePath))));
-  const modSet = Array.from(new Set(nodeToMod.values()));
-  const modNodes = modSet.map((mod) => {
-    const children = nodes.filter((n) => nodeToMod.get(n.id) === mod);
-    return {
-      id: 'mod:' + mod,
-      label: mod.split('/').pop() || mod || 'root',
-      type: 'file' as GraphNode['type'],
-      fileId: 'mod:' + mod,
-      filePath: mod,
-      centrality: children.length / Math.max(1, nodes.length),
-      module: mod.split('/')[0] || 'root',
-    };
-  });
-  const edgeMap = new Map<string, { source: string; target: string; weight: number }>();
-  data.edges.forEach((e) => {
-    const sm = nodeToMod.get(e.source);
-    const tm = nodeToMod.get(e.target);
-    if (!sm || !tm || sm === tm) return;
-    const a = 'mod:' + sm;
-    const b = 'mod:' + tm;
-    const key = a + '->' + b;
-    const existing = edgeMap.get(key);
-    if (existing) existing.weight += 1;
-    else edgeMap.set(key, { source: a, target: b, weight: 1 });
-  });
-  const modEdges = Array.from(edgeMap.values()).map((e, i) => ({
-    id: 'me' + i,
-    source: e.source,
-    target: e.target,
-    kind: 'IMPORTS' as GraphEdge['kind'],
-    weight: e.weight,
-  }));
-  return { nodes: modNodes, edges: modEdges, crossModuleEdges: modEdges.length };
-}
-
 interface Props {
   data:           GraphData;
   vectronMode:    boolean;
@@ -468,7 +391,6 @@ export default function GraphView2D({
   const eFilterRef = useRef(edgeFilters);
   const queryRef  = useRef(queryIds);
 
-  useEffect(() => { setLodShowAll(false); setLodPath(null); }, [data]);
   useEffect(() => { vModeRef.current = vectronMode; }, [vectronMode]);
   useEffect(() => { fileViewModeRef.current = fileViewMode; }, [fileViewMode]);
   useEffect(() => { interactiveRef.current = interactive; }, [interactive]);
@@ -485,36 +407,12 @@ export default function GraphView2D({
   const [computing, setComputing] = useState(false);
   const [layoutPaused, setLayoutPaused] = useState(false);
   const [showTests, setShowTests] = useState(false);
-  const [lodShowAll, setLodShowAll] = useState(false);
-  const [lodPath, setLodPath] = useState<string | null>(null);
-  const [lodWarning, setLodWarning] = useState(false);
   const testNodeCount = useMemo(
     () => data.nodes.filter((node) => isTestOrFixturePath(node.filePath || '')).length,
     [data],
   );
 
-  const effectiveData = useMemo(() => {
-    if (!data || !data.nodes || data.nodes.length === 0) return data;
-    if (lodShowAll) return data;
-    if (data.nodes.length <= LARGE_GRAPH_THRESHOLD) return data;
-    if (lodPath) {
-      const prefix = lodPath;
-      const filteredNodes = data.nodes.filter((n) => {
-        const p = (n.filePath || '').replace(/\\/g, '/');
-        return p === prefix || p.startsWith(prefix + '/');
-      });
-      if (filteredNodes.length > 0 && filteredNodes.length <= LARGE_GRAPH_THRESHOLD) {
-        const keep = new Set(filteredNodes.map((n) => n.id));
-        return {
-          nodes: filteredNodes,
-          edges: data.edges.filter((e) => keep.has(e.source) && keep.has(e.target)),
-          crossModuleEdges: data.crossModuleEdges,
-        };
-      }
-      return lodAggregate(data, lodPath);
-    }
-    return lodAggregate(data, null);
-  }, [data, lodShowAll, lodPath]);
+  const effectiveData = data;
 
   /* ─── lifecycle ────────────────────────────────────────────────── */
 
@@ -768,43 +666,58 @@ export default function GraphView2D({
     const N = nodes.length;
     const rand = createSeededRandom(graphSeed(nodes.length, edges.length));
 
-    /* ── 1. SEED LAYOUT — Fermat spiral for anchors ─────────────── */
-    const SPIRAL_RADIUS  = Math.sqrt(N) * 30;
+    /* ── 1. SEED LAYOUT — Fermat spiral ─────────────────────────── */
+    const spreadAll      = N > SPREAD_NODE_THRESHOLD;
+    const SPIRAL_RADIUS  = Math.sqrt(N) * (spreadAll ? 42 : 30);
     const SCATTER_RADIUS = Math.sqrt(N) * 2.4;
     const PHI            = Math.PI * (3 - Math.sqrt(5));
-
-    const anchors    = nodes.filter(n => n.type === 'file');
-    const dependents = nodes.filter(n => n.type !== 'file');
-
-    const anchorPos = new Map<string, { x: number; y: number }>();
-    anchors.forEach((node, i) => {
-      const theta = i * PHI;
-      const r     = SPIRAL_RADIUS * Math.sqrt((i + 1) / Math.max(anchors.length, 1));
-      const jitter = SPIRAL_RADIUS * 0.12;
-      anchorPos.set(node.id, {
-        x: r * Math.cos(theta) + (rand() - 0.5) * jitter,
-        y: r * Math.sin(theta) + (rand() - 0.5) * jitter,
-      });
-    });
-
     const seedPos = new Map<string, { x: number; y: number }>();
-    anchors.forEach(n => seedPos.set(n.id, anchorPos.get(n.id)!));
 
-    dependents.forEach(n => {
-      if (n.type === 'import') {
-        seedPos.set(n.id, { x: (rand() - 0.5) * 5, y: (rand() - 0.5) * 5 });
-        return;
-      }
-      const parent = n.fileId ? anchorPos.get(n.fileId) : null;
-      if (parent) {
-        seedPos.set(n.id, {
-          x: parent.x + (rand() - 0.5) * SCATTER_RADIUS,
-          y: parent.y + (rand() - 0.5) * SCATTER_RADIUS,
+    if (spreadAll) {
+      // Huge graphs: place every node on one wide spiral so nothing starts
+      // packed in the center.
+      nodes.forEach((node, i) => {
+        const theta = i * PHI;
+        const r     = SPIRAL_RADIUS * Math.sqrt((i + 1) / N);
+        const jitter = SPIRAL_RADIUS * 0.05;
+        seedPos.set(node.id, {
+          x: r * Math.cos(theta) + (rand() - 0.42) * jitter,
+          y: r * Math.sin(theta) + (rand() - 0.42) * jitter,
         });
-      } else {
-        seedPos.set(n.id, { x: (rand() - 0.5) * SPIRAL_RADIUS * 0.3, y: (rand() - 0.5) * SPIRAL_RADIUS * 0.3 });
-      }
-    });
+      });
+    } else {
+      const anchors    = nodes.filter(n => n.type === 'file');
+      const dependents = nodes.filter(n => n.type !== 'file');
+
+      const anchorPos = new Map<string, { x: number; y: number }>();
+      anchors.forEach((node, i) => {
+        const theta = i * PHI;
+        const r     = SPIRAL_RADIUS * Math.sqrt((i + 1) / Math.max(anchors.length, 1));
+        const jitter = SPIRAL_RADIUS * 0.12;
+        anchorPos.set(node.id, {
+          x: r * Math.cos(theta) + (rand() - 0.5) * jitter,
+          y: r * Math.sin(theta) + (rand() - 0.5) * jitter,
+        });
+      });
+
+      anchors.forEach(n => seedPos.set(n.id, anchorPos.get(n.id)!));
+
+      dependents.forEach(n => {
+        if (n.type === 'import') {
+          seedPos.set(n.id, { x: (rand() - 0.5) * 5, y: (rand() - 0.5) * 5 });
+          return;
+        }
+        const parent = n.fileId ? anchorPos.get(n.fileId) : null;
+        if (parent) {
+          seedPos.set(n.id, {
+            x: parent.x + (rand() - 0.5) * SCATTER_RADIUS,
+            y: parent.y + (rand() - 0.5) * SCATTER_RADIUS,
+          });
+        } else {
+          seedPos.set(n.id, { x: (rand() - 0.5) * SPIRAL_RADIUS * 0.3, y: (rand() - 0.5) * SPIRAL_RADIUS * 0.3 });
+        }
+      });
+    }
 
     /* ── 2. DEGREE MAP ───────────────────────────────────────────── */
     const degree = new Map<string, number>();
@@ -1043,10 +956,6 @@ export default function GraphView2D({
       if (!interactiveRef.current) return;
       const attrs = graph.getNodeAttributes(node);
       console.log('Clicked node:', attrs.label ?? node);
-      if (typeof node === 'string' && node.startsWith('mod:')) {
-        setLodPath(node.slice(4));
-        return;
-      }
       clickRef.current(node);
       if (fileViewModeRef.current) {
         fileViewRef.current(node);
@@ -1066,8 +975,8 @@ export default function GraphView2D({
     layoutElapsedRef.current = 0;
 
     const overridesFor = (count: number) => ({
-      gravity:                        count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.15,
-      scalingRatio:                   count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 100,
+      gravity:                        count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.05,
+      scalingRatio:                   count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 260,
       slowDown:                       count < 500 ? 1   : count < 2000 ? 2   : count < 10000 ? 3   : 5,
       barnesHutOptimize:              count > 200,
       barnesHutTheta:                 count > 2000 ? 0.8 : 0.6,
@@ -1075,7 +984,7 @@ export default function GraphView2D({
       outboundAttractionDistribution: true,
       linLogMode:                     false,
       adjustSizes:                    true,
-      edgeWeightInfluence:            1,
+      edgeWeightInfluence:            count >= 10000 ? 0.6 : 1,
     });
 
     // Layout runs on a subgraph: tests and fixtures are excluded while hidden.
@@ -1165,41 +1074,6 @@ export default function GraphView2D({
         >
           {showTests ? 'HIDE' : 'SHOW'} TESTS &amp; FIXTURES ({testNodeCount})
         </button>
-      )}
-      {data.nodes.length > LARGE_GRAPH_THRESHOLD && (
-        <div style={{ position: 'absolute', top: 12, right: 14, zIndex: 12, display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end' }}>
-          {lodPath && (
-            <button type="button" onClick={() => setLodPath(null)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
-              BACK (module view)
-            </button>
-          )}
-          {!lodShowAll ? (
-            <button type="button" onClick={() => setLodWarning(true)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
-              SHOW ALL NODES
-            </button>
-          ) : (
-            <button type="button" onClick={() => setLodShowAll(false)} style={{ background: 'rgba(13,17,23,0.82)', border: '1px solid rgba(0,217,255,0.28)', color: '#00D9FF', borderRadius: 4, padding: '4px 8px', fontSize: 10, fontFamily: 'monospace', cursor: 'pointer' }}>
-              MODULE VIEW
-            </button>
-          )}
-          {lodPath && (
-            <div style={{ color: 'rgba(228,228,237,0.5)', fontSize: 9, fontFamily: 'monospace', maxWidth: 220, textAlign: 'right' }}>
-              {lodPath}
-            </div>
-          )}
-        </div>
-      )}
-      {lodWarning && (
-        <div style={{ position: 'absolute', inset: 0, zIndex: 30, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <div style={{ background: '#0d1117', border: '1px solid rgba(255,159,10,0.45)', borderRadius: 8, padding: 20, maxWidth: 360, color: '#e4e4ed', fontFamily: 'monospace', fontSize: 12 }}>
-            <div style={{ marginBottom: 10, color: '#FF9F0A', fontWeight: 700 }}>WARNING</div>
-            <div style={{ marginBottom: 16 }}>Rendering all {data.nodes.length} nodes may freeze the browser. Continue?</div>
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-              <button type="button" onClick={() => setLodWarning(false)} style={{ background: 'transparent', border: '1px solid rgba(228,228,237,0.3)', color: '#e4e4ed', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontFamily: 'monospace', fontSize: 11 }}>Cancel</button>
-              <button type="button" onClick={() => { setLodShowAll(true); setLodWarning(false); }} style={{ background: 'rgba(255,159,10,0.2)', border: '1px solid #FF9F0A', color: '#FF9F0A', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontFamily: 'monospace', fontSize: 11 }}>Show all</button>
-            </div>
-          </div>
-        </div>
       )}
       {vectronMode && <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2, background: 'repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(0,255,148,0.01) 3px, rgba(0,255,148,0.01) 4px)' }} />}
       {vectronMode && blastIds.size > 0 && (
