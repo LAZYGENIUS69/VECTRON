@@ -85,7 +85,8 @@ const EDGE_LEGEND = [
 ];
 
 const POLISH_FRAMES = 18;
-const SPREAD_NODE_THRESHOLD = 5000;
+// Only huge repos use the wide spread seed and weaker gravity.
+const SPREAD_NODE_THRESHOLD = 15000;
 const FAR_NODE_RADIUS = 460;
 const BALANCED_RADIUS = 330;
 const ISOLATED_RADIUS = 120;
@@ -974,18 +975,20 @@ export default function GraphView2D({
     remainingDurationRef.current = duration;
     layoutElapsedRef.current = 0;
 
-    const overridesFor = (count: number) => ({
-      gravity:                        count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.05,
-      scalingRatio:                   count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 260,
-      slowDown:                       count < 500 ? 1   : count < 2000 ? 2   : count < 10000 ? 3   : 5,
-      barnesHutOptimize:              count > 200,
-      barnesHutTheta:                 count > 2000 ? 0.8 : 0.6,
-      strongGravityMode:              false,
-      outboundAttractionDistribution: true,
-      linLogMode:                     false,
-      adjustSizes:                    true,
-      edgeWeightInfluence:            count >= 10000 ? 0.6 : 1,
-    });
+    const overridesFor = (count: number, huge: boolean) => {
+      return {
+        gravity:                        huge ? 0.05 : count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.15,
+        scalingRatio:                   huge ? 260  : count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 100,
+        slowDown:                       count < 500 ? 1   : count < 2000 ? 2   : count < 10000 ? 3   : 5,
+        barnesHutOptimize:              count > 200,
+        barnesHutTheta:                 count > 2000 ? 0.8 : 0.6,
+        strongGravityMode:              false,
+        outboundAttractionDistribution: true,
+        linLogMode:                     false,
+        adjustSizes:                    true,
+        edgeWeightInfluence:            huge ? 0.6 : 1,
+      };
+    };
 
     // Layout runs on a subgraph: tests and fixtures are excluded while hidden.
     const launchLayout = (includeTests: boolean, startNow: boolean) => {
@@ -1007,7 +1010,7 @@ export default function GraphView2D({
       );
       if (layoutGraph.order === 0) return;
 
-      const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order) };
+      const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order, N > SPREAD_NODE_THRESHOLD) };
       const layout = new FA2Layout(layoutGraph, { settings });
       let lastWorkerRefresh = 0;
       const refreshMs = layoutGraph.order > NOVERLAP_MAX_NODES ? WORKER_REFRESH_LARGE_MS : WORKER_REFRESH_MS;
