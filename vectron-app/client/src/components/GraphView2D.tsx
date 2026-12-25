@@ -172,8 +172,9 @@ function computeNodeRadius(kind: string, degree: number, totalNodes: number): nu
   };
   const b     = BASE[kind] ?? BASE._fallback;
   const bonus = Math.log1p(degree) * 0.55;
-  const density = totalNodes > 5000 ? 0.34 : totalNodes > 1000 ? 0.5 : 0.72;
-  return Math.max(1.2, Math.min((b + bonus) * density, 8.5));
+  const huge = totalNodes > SPREAD_NODE_THRESHOLD;
+  const density = huge ? 0.22 : totalNodes > 5000 ? 0.34 : totalNodes > 1000 ? 0.5 : 0.72;
+  return Math.max(huge ? 0.9 : 1.2, Math.min((b + bonus) * density, huge ? 5.5 : 8.5));
 }
 
 /**
@@ -762,6 +763,7 @@ export default function GraphView2D({
         color:    nodeColor.get(n.id) ?? KIND_HUES._fallback,
         label:    n.label ?? n.id,
         nodeType: n.type,
+        module:   n.module || 'root',
         filePath: n.filePath,
         isTestFixture: isTestOrFixturePath(n.filePath || ''),
         mass:     computeNodeMass(n.type, N),
@@ -774,10 +776,16 @@ export default function GraphView2D({
       if (graph.hasEdge(e.source, e.target)) return;
       const vis = LINK_VISUALS[e.kind] ?? LINK_VISUALS._fallback;
       const w = (e as { weight?: number }).weight ?? 1;
+      const huge = N > SPREAD_NODE_THRESHOLD;
+      // Huge graphs: dim and thin the edges so they do not fog the nodes.
+      const edgeAlpha = parseInt(vis.opacity, 16);
+      const opacityHex = huge
+        ? Math.max(4, Math.round(edgeAlpha * 0.25)).toString(16).padStart(2, '0')
+        : vis.opacity;
       graph.addEdge(e.source, e.target, {
         kind:      e.kind,
-        size:      Math.max(0.5, vis.width * (1 + Math.log1p(w) * 0.35)),
-        color:     vis.hue + vis.opacity,
+        size:      Math.max(huge ? 0.3 : 0.5, vis.width * (1 + Math.log1p(w) * 0.35) * (huge ? 0.6 : 1)),
+        color:     vis.hue + opacityHex,
         type:      N > 10000 ? 'line' : 'curved',
         curvature: 0.12 + rand() * 0.08,
       });
@@ -889,6 +897,13 @@ export default function GraphView2D({
           return out;
         }
 
+        // Huge graphs: hide edges at overview. Thousands of lines fog the
+        // nodes. A click, query or blast shows the edges of the focus set.
+        if (N > SPREAD_NODE_THRESHOLD && !sel && query.size === 0 && !(isV && blast.size > 0)) {
+          out.hidden = true;
+          return out;
+        }
+
         if (isV && blast.size > 0) {
           const sIn = blast.has(src) || src === sel;
           const tIn = blast.has(tgt) || tgt === sel;
@@ -953,6 +968,30 @@ export default function GraphView2D({
     sigmaRef.current = sigma;
     setTimeout(() => sigma.refresh(), 100);
 
+    // Huge graphs: fit the camera to the visible nodes only, so hidden
+    // tests and fixtures do not shrink the visible graph into a small disc.
+    const fitHugeView = () => {
+      if (N <= SPREAD_NODE_THRESHOLD) return;
+      const includeTests = showTestsRef.current;
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      graph.forEachNode((_id, attrs) => {
+        if (!includeTests && attrs.isTestFixture) return;
+        const x = attrs.x as number;
+        const y = attrs.y as number;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      });
+      if (!Number.isFinite(minX)) return;
+      const padX = Math.max(1, (maxX - minX) * 0.03);
+      const padY = Math.max(1, (maxY - minY) * 0.03);
+      sigma.setCustomBBox({ x: [minX - padX, maxX + padX], y: [minY - padY, maxY + padY] });
+      sigma.getCamera().setState({ x: 0.5, y: 0.5, ratio: 1, angle: 0 });
+      sigma.refresh();
+    };
+    fitHugeView();
+
     sigma.on('clickNode',  ({ node }) => {
       if (!interactiveRef.current) return;
       const attrs = graph.getNodeAttributes(node);
@@ -975,20 +1014,18 @@ export default function GraphView2D({
     remainingDurationRef.current = duration;
     layoutElapsedRef.current = 0;
 
-    const overridesFor = (count: number, huge: boolean) => {
-      return {
-        gravity:                        huge ? 0.05 : count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.15,
-        scalingRatio:                   huge ? 260  : count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 100,
-        slowDown:                       count < 500 ? 1   : count < 2000 ? 2   : count < 10000 ? 3   : 5,
-        barnesHutOptimize:              count > 200,
-        barnesHutTheta:                 count > 2000 ? 0.8 : 0.6,
-        strongGravityMode:              false,
-        outboundAttractionDistribution: true,
-        linLogMode:                     false,
-        adjustSizes:                    true,
-        edgeWeightInfluence:            huge ? 0.6 : 1,
-      };
-    };
+    const overridesFor = (count: number) => ({
+      gravity:                        count < 500 ? 0.8 : count < 2000 ? 0.5 : count < 10000 ? 0.3 : 0.15,
+      scalingRatio:                   count < 500 ? 15  : count < 2000 ? 30  : count < 10000 ? 60  : 100,
+      slowDown:                       count < 500 ? 1   : count < 2000 ? 2   : count < 10000 ? 3   : 5,
+      barnesHutOptimize:              count > 200,
+      barnesHutTheta:                 count > 2000 ? 0.8 : 0.6,
+      strongGravityMode:              false,
+      outboundAttractionDistribution: true,
+      linLogMode:                     false,
+      adjustSizes:                    true,
+      edgeWeightInfluence:            1,
+    });
 
     // Layout runs on a subgraph: tests and fixtures are excluded while hidden.
     const launchLayout = (includeTests: boolean, startNow: boolean) => {
@@ -1010,7 +1047,57 @@ export default function GraphView2D({
       );
       if (layoutGraph.order === 0) return;
 
-      const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order, N > SPREAD_NODE_THRESHOLD) };
+      if (N > SPREAD_NODE_THRESHOLD) {
+        // Huge graphs: skip ForceAtlas2. With tens of thousands of nodes it
+        // packs low-degree nodes into one dense ring. Instead place every
+        // visible node on an even spiral, one colour wedge per module.
+        const ids = layoutGraph.nodes();
+        const moduleOf = (id: string) => String(graph.getNodeAttribute(id, 'module') ?? 'root');
+        ids.sort((a, b) => {
+          const ma = moduleOf(a), mb = moduleOf(b);
+          if (ma !== mb) return ma < mb ? -1 : 1;
+          const ta = String(graph.getNodeAttribute(a, 'nodeType') ?? '');
+          const tb = String(graph.getNodeAttribute(b, 'nodeType') ?? '');
+          if (ta !== tb) return ta < tb ? -1 : 1;
+          return a < b ? -1 : a > b ? 1 : 0;
+        });
+        const V = ids.length;
+        const radius = Math.sqrt(V) * 42;
+        const jitter = radius * 0.035;
+        const rnd = createSeededRandom(graphSeed(V, layoutGraph.size));
+        let startAngle = 0;
+        let i = 0;
+        while (i < V) {
+          const mod = moduleOf(ids[i]);
+          let end = i + 1;
+          while (end < V && moduleOf(ids[end]) === mod) end += 1;
+          const k = end - i;
+          const wedge = (Math.PI * 2 * k) / V;
+          for (let j = 0; j < k; j += 1) {
+            const id = ids[i + j];
+            const r = radius * Math.sqrt((j + 0.5) / k);
+            const theta = startAngle + ((j * PHI) % (Math.PI * 2)) / (Math.PI * 2) * wedge;
+            layoutGraph.setNodeAttribute(id, 'x', r * Math.cos(theta) + (rnd() - 0.5) * jitter);
+            layoutGraph.setNodeAttribute(id, 'y', r * Math.sin(theta) + (rnd() - 0.5) * jitter);
+          }
+          startAngle += wedge;
+          i = end;
+        }
+        copyPositions(layoutGraph, graph);
+        fitHugeView();
+        layoutRef.current = null;
+        layoutGraphRef.current = null;
+        layoutStartedAtRef.current = null;
+        onLayoutTimingRef.current?.(0);
+        setComputing(false);
+        setLayoutPaused(false);
+        restartLayoutRef.current = (nextIncludeTests: boolean) => {
+          launchLayout(nextIncludeTests, false);
+        };
+        return;
+      }
+
+      const settings = { ...forceAtlas2.inferSettings(layoutGraph), ...overridesFor(layoutGraph.order) };
       const layout = new FA2Layout(layoutGraph, { settings });
       let lastWorkerRefresh = 0;
       const refreshMs = layoutGraph.order > NOVERLAP_MAX_NODES ? WORKER_REFRESH_LARGE_MS : WORKER_REFRESH_MS;
