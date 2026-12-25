@@ -2,7 +2,9 @@ import type { Node as SyntaxNode, Parser as WsParser } from "web-tree-sitter";
 import { createEmptyLangParsedFile, normalizeTypeText, TypeEnv } from "./lang-common.js";
 import type {
   ParsedCall,
+  ParsedCallArg,
   ParsedCallKind,
+  ParsedCallLambdaRef,
   ParsedFieldInfo,
   ParsedFile,
   ParsedHeritage,
@@ -95,11 +97,24 @@ interface KtTypeWork {
 }
 
 interface ReceiverDesc {
-  kind: "this" | "super" | "type" | "value" | "expression";
+  kind: "this" | "super" | "type" | "value" | "expression" | "call";
   rootType?: string;
   members: string[];
   isLocal?: boolean;
   explicitSuperType?: string;
+  /** Set when the receiver is the result of another call (fluent chains). */
+  call?: ParsedCall;
+}
+
+interface KtArg {
+  expr: SyntaxNode;
+  name?: string;
+  isLambda: boolean;
+}
+
+interface KtCallShape {
+  fn: SyntaxNode | null;
+  args: KtArg[];
 }
 
 interface KtState {
@@ -108,6 +123,107 @@ interface KtState {
   topLevelFunctionReturns: Map<string, string>;
   calls: ParsedCall[];
   seenCallKeys: Set<string>;
+}
+
+function flattenKotlinCall(node: SyntaxNode): KtCallShape {
+  let cur: SyntaxNode = node;
+  const trailing: SyntaxNode[] = [];
+  for (;;) {
+    if (cur.type !== "call_expression") return { fn: null, args: [] };
+    const kids = cur.namedChildren;
+    const first = kids[0];
+    const rest = kids.slice(1);
+    if (
+      first?.type === "call_expression" &&
+      rest.length > 0 &&
+      rest.every((r) => r.type === "annotated_lambda" || r.type === "lambda_literal")
+    ) {
+      trailing.push(...rest);
+      cur = first;
+      continue;
+    }
+    const args: KtArg[] = [];
+    for (const child of rest) args.push(...parseKotlinArgChild(child));
+    for (const t of trailing) args.push(...parseKotlinArgChild(t));
+    return { fn: first ?? null, args };
+  }
+}
+
+function parseKotlinArgChild(child: SyntaxNode): KtArg[] {
+  if (child.type === "annotated_lambda" || child.type === "lambda_literal") {
+    const lambda =
+      child.type === "lambda_literal"
+        ? child
+        : child.namedChildren.find((c) => c.type === "lambda_literal") ?? child;
+    return [{ expr: lambda, isLambda: true }];
+  }
+  if (child.type !== "value_arguments") return [];
+  const out: KtArg[] = [];
+  for (const arg of child.namedChildren) {
+    if (arg.type !== "value_argument") continue;
+    const named = arg.namedChildren;
+    const hasEq = arg.children.some((c) => c.type === "=");
+    if (hasEq && named.length >= 2 && named[0].type === "identifier") {
+      const expr = named[named.length - 1];
+      const isLambda = expr.type === "lambda_literal" || expr.type === "annotated_lambda";
+      out.push({ expr: isLambda ? expr.namedChildren.find((c) => c.type === "lambda_literal") ?? expr : expr, name: named[0].text, isLambda });
+    } else if (named.length) {
+      const expr = named.find((c) => c.type !== "spread_operator") ?? named[0];
+      const isLambda = expr.type === "lambda_literal" || expr.type === "annotated_lambda";
+      out.push({ expr, isLambda });
+    }
+  }
+  return out;
+}
+
+function inferKotlinArgType(expr: SyntaxNode, env: TypeEnv, state: KtState): string | undefined {
+  switch (expr.type) {
+    case "number_literal": {
+      const text = expr.text.trim();
+      if (/[lL]$/.test(text)) return "Long";
+      if (/[fF]$/.test(text)) return "Float";
+      if (/[.eE]/.test(text) && !/^0[xX]/.test(text)) return "Double";
+      return "Int";
+    }
+    case "string_literal":
+      return "String";
+    case "character_literal":
+      return "Char";
+    case "boolean_literal":
+      return "Boolean";
+    case "null":
+      return "Null";
+    case "lambda_literal":
+    case "annotated_lambda":
+      return "Function";
+    case "identifier": {
+      const text = expr.text.trim();
+      if (text === "true" || text === "false") return "Boolean";
+      if (text === "null") return "Null";
+      const found = env.lookup(text);
+      return typeof found === "string" && found !== LOCAL_FN_SENTINEL ? found : undefined;
+    }
+    case "parenthesized_expression": {
+      const inner = expr.namedChildren[0];
+      return inner ? inferKotlinArgType(inner, env, state) : undefined;
+    }
+    case "call_expression":
+      return inferKotlinExprType(expr, env, state);
+    case "as_expression": {
+      const t = expr.namedChildren.find((c) => c.type === "user_type" || c.type === "nullable_type");
+      return typeTextOf(t);
+    }
+    default:
+      return undefined;
+  }
+}
+
+function kotlinCallArgs(args: KtArg[], env: TypeEnv, state: KtState): ParsedCallArg[] {
+  return args.map((arg) => ({
+    name: arg.name,
+    type: arg.isLambda ? "Function" : inferKotlinArgType(arg.expr, env, state),
+    isLambda: arg.isLambda || undefined,
+  }));
 }
 
 function describeKotlinExpr(node: SyntaxNode, env: TypeEnv, state: KtState): ReceiverDesc {
@@ -146,6 +262,11 @@ function describeKotlinExpr(node: SyntaxNode, env: TypeEnv, state: KtState): Rec
       }
       return { kind: "value", rootType: undefined, members: [], isLocal: false };
     }
+    case "call_expression": {
+      const call = buildKotlinCallRecord(node, env, state, null, undefined, "call");
+      if (!call) return { kind: "expression", members: [] };
+      return { kind: "call", members: [], call };
+    }
     case "navigation_expression": {
       if (isReferenceNavigation(node)) return { kind: "expression", members: [] };
       const receiver = node.namedChildren[0];
@@ -159,6 +280,74 @@ function describeKotlinExpr(node: SyntaxNode, env: TypeEnv, state: KtState): Rec
     default:
       return { kind: "expression", members: [] };
   }
+}
+
+function buildKotlinCallRecord(
+  node: SyntaxNode,
+  env: TypeEnv,
+  state: KtState,
+  caller: string | null,
+  callerType: string | undefined,
+  callKindOverride: ParsedCallKind,
+): ParsedCall | null {
+  const { fn, args } = flattenKotlinCall(node);
+  if (!fn) return null;
+  const callArgs = kotlinCallArgs(args, env, state);
+  const argFields = {
+    argCount: args.length,
+    args: callArgs.length ? callArgs : undefined,
+  };
+  if (fn.type === "identifier") {
+    const callee = fn.text.trim();
+    if (!callee) return null;
+    let callKind: ParsedCallKind = callKindOverride;
+    if (callKindOverride === "call") {
+      const isFileFn = state.topLevelFunctionNames.has(callee);
+      if (!isFileFn && (state.fileTypeNames.has(callee) || /^[A-Z]/.test(callee))) callKind = "new";
+    }
+    return { caller, callerType, callee, callKind, line: lineOf(node), ...argFields };
+  }
+  if (fn.type === "navigation_expression" && !isReferenceNavigation(fn)) {
+    const receiverNode = fn.namedChildren[0];
+    const member = fn.namedChildren[fn.namedChildren.length - 1];
+    if (!receiverNode || !member || member === receiverNode) return null;
+    const callee = member.text.trim();
+    if (!callee) return null;
+    const desc = describeKotlinExpr(receiverNode, env, state);
+    const base = { caller, callerType, callee, callKind: callKindOverride, line: lineOf(node), ...argFields };
+    if (desc.kind === "this" || desc.kind === "super") {
+      return {
+        ...base,
+        receiver: receiverNode.text,
+        receiverKind: desc.kind,
+        receiverMembers: desc.members.length ? desc.members : undefined,
+      };
+    }
+    const rawReceiver = receiverNode.text.trim();
+    const qualified = /^[A-Za-z_][\w$]*(?:\??\.[A-Za-z_][\w$]*)*$/.test(rawReceiver);
+    if (desc.kind === "call") {
+      return {
+        ...base,
+        receiver: rawReceiver,
+        receiverKind: "expression",
+        receiverCall: desc.call,
+        receiverMembers: desc.members.length ? desc.members : undefined,
+      };
+    }
+    const hasRoot = Boolean(desc.rootType) && desc.kind !== "expression";
+    if (!hasRoot && !(desc.kind === "value" && qualified)) return null;
+    return {
+      ...base,
+      receiver: rawReceiver,
+      receiverKind: desc.kind,
+      receiverType: desc.kind === "value" && desc.members.length === 0 ? desc.rootType : undefined,
+      receiverRootType: desc.rootType,
+      receiverMembers: desc.members.length ? desc.members : undefined,
+      receiverRootIsLocal: desc.kind === "value" ? Boolean(desc.isLocal) : undefined,
+      receiverRootIsType: desc.kind === "type" ? true : undefined,
+    };
+  }
+  return null;
 }
 
 function isReferenceNavigation(node: SyntaxNode): boolean {
@@ -212,14 +401,64 @@ function inferKotlinExprType(node: SyntaxNode | null, env: TypeEnv, state: KtSta
   }
 }
 
+function functionTypeReceiver(typeNode: SyntaxNode | undefined): string | undefined {
+  if (!typeNode || typeNode.type !== "function_type") return undefined;
+  const kids = typeNode.children;
+  const dotIdx = kids.findIndex((c) => c.type === ".");
+  const paramsIdx = kids.findIndex((c) => c.type === "function_type_parameters");
+  if (dotIdx === -1 || paramsIdx === -1 || dotIdx > paramsIdx) return undefined;
+  const receiverNode = kids.find(
+    (c) => c.type === "user_type" || c.type === "nullable_type" || c.type === "parenthesized_type",
+  );
+  return receiverNode ? normalizeTypeText(receiverNode.text) : undefined;
+}
+
+function parameterInfo(param: SyntaxNode): ParsedFieldInfo | null {
+  const nameNode = param.namedChildren.find((c) => c.type === "identifier");
+  if (!nameNode) return null;
+  const typeNode = param.namedChildren.find(
+    (c) => c.type === "user_type" || c.type === "nullable_type" || c.type === "function_type" || c.type === "parenthesized_type",
+  );
+  const isFunctionType = typeNode?.type === "function_type";
+  const prefix = param.text.slice(0, Math.max(0, nameNode.startIndex - param.startIndex));
+  const hasDefault = param.children.some((c) => c.type === "=");
+  const isVararg = /\bvararg\b/.test(prefix);
+  return {
+    name: nameNode.text,
+    type: typeNode ? typeTextOf(typeNode) : undefined,
+    functionReceiver: functionTypeReceiver(typeNode),
+    isFunctionType: isFunctionType || undefined,
+    hasDefault: hasDefault || undefined,
+    isVararg: isVararg || undefined,
+  };
+}
+
 function parseParameterList(paramsNode: SyntaxNode | null): ParsedFieldInfo[] {
   const out: ParsedFieldInfo[] = [];
   if (!paramsNode) return out;
-  for (const param of paramsNode.namedChildren) {
+  const kids = paramsNode.children;
+  for (let i = 0; i < kids.length; i += 1) {
+    const param = kids[i];
     if (param.type !== "parameter") continue;
-    const nameNode = param.namedChildren.find((c) => c.type === "identifier");
-    const typeNode = param.namedChildren.find((c) => c.type === "user_type" || c.type === "nullable_type" || c.type === "function_type" || c.type === "parenthesized_type");
-    if (nameNode) out.push({ name: nameNode.text, type: typeNode ? typeTextOf(typeNode) : undefined });
+    const info = parameterInfo(param);
+    if (!info) continue;
+    if (!info.isVararg) {
+      // `vararg` can be a sibling token before the parameter node.
+      for (let k = i - 1; k >= 0 && kids[k].type !== "," && kids[k].type !== "("; k -= 1) {
+        if (kids[k].text === "vararg") {
+          info.isVararg = true;
+          break;
+        }
+      }
+    }
+    // Default values are siblings of the parameter node: `param = expr`.
+    let j = i + 1;
+    if (kids[j]?.type === "=") {
+      info.hasDefault = true;
+      j += 1;
+      while (j < kids.length && kids[j].type !== "," && kids[j].type !== ")") j += 1;
+    }
+    out.push(info);
   }
   return out;
 }
@@ -231,13 +470,12 @@ function parseClassParams(paramsNode: SyntaxNode | null): { all: ParsedFieldInfo
   for (const param of paramsNode.namedChildren) {
     if (param.type !== "class_parameter") continue;
     const nameNode = param.namedChildren.find((c) => c.type === "identifier");
-    const typeNode = param.namedChildren.find((c) => c.type === "user_type" || c.type === "nullable_type" || c.type === "function_type" || c.type === "parenthesized_type");
     if (!nameNode) continue;
-    const name = nameNode.text;
-    const type = typeNode ? typeTextOf(typeNode) : undefined;
-    all.push({ name, type });
+    const info = parameterInfo(param);
+    if (!info) continue;
+    all.push(info);
     const prefix = param.text.slice(0, Math.max(0, nameNode.startIndex - param.startIndex));
-    if (/\b(val|var)\b/.test(prefix)) properties.push({ name, type });
+    if (/\b(val|var)\b/.test(prefix)) properties.push(info);
   }
   return { all, properties };
 }
@@ -670,10 +908,14 @@ export function parseKotlinWithTreeSitter(
     }
 
     // ── Pass B: walk bodies ────────────────────────────────────────────────
-    const addCall = (call: ParsedCall) => {
-      const key = `${call.caller ?? ""}\0${call.callee}\0${call.callKind}\0${call.receiver ?? ""}\0${call.line ?? 0}`;
+    const lambdaRefStack: ParsedCallLambdaRef[] = [];
+    const addCall = (input: ParsedCall) => {
+      const key = `${input.caller ?? ""}\0${input.callee}\0${input.callKind}\0${input.receiver ?? ""}\0${input.line ?? 0}`;
       if (state.seenCallKeys.has(key)) return;
       state.seenCallKeys.add(key);
+      const call = lambdaRefStack.length && !input.lambdaRefs
+        ? { ...input, lambdaRefs: [...lambdaRefStack] }
+        : input;
       state.calls.push(call);
     };
 
@@ -705,24 +947,37 @@ export function parseKotlinWithTreeSitter(
       callerType: string | undefined,
       env: TypeEnv,
       callKind: ParsedCallKind,
-    ): void => {
-      if (!callee) return;
+      argFields?: { argCount?: number; args?: ParsedCallArg[] },
+    ): ParsedCall | null => {
+      if (!callee) return null;
       const desc = describeKotlinExpr(receiverNode, env, state);
-      const base = { caller, callerType, callee, callKind, line: lineOf(node) };
+      const base = { caller, callerType, callee, callKind, line: lineOf(node), ...argFields };
       if (desc.kind === "this" || desc.kind === "super") {
-        addCall({
+        const record: ParsedCall = {
           ...base,
           receiver: receiverNode.text,
           receiverKind: desc.kind,
           receiverMembers: desc.members.length ? desc.members : undefined,
-        });
-        return;
+        };
+        addCall(record);
+        return record;
       }
       const rawReceiver = receiverNode.text.trim();
+      if (desc.kind === "call") {
+        const record: ParsedCall = {
+          ...base,
+          receiver: rawReceiver,
+          receiverKind: "expression",
+          receiverCall: desc.call,
+          receiverMembers: desc.members.length ? desc.members : undefined,
+        };
+        addCall(record);
+        return record;
+      }
       const qualified = /^[A-Za-z_][\w$]*(?:\??\.[A-Za-z_][\w$]*)*$/.test(rawReceiver);
       const hasRoot = Boolean(desc.rootType) && desc.kind !== "expression";
-      if (!hasRoot && !(desc.kind === "value" && qualified)) return;
-      addCall({
+      if (!hasRoot && !(desc.kind === "value" && qualified)) return null;
+      const record: ParsedCall = {
         ...base,
         receiver: rawReceiver,
         receiverKind: desc.kind,
@@ -731,7 +986,46 @@ export function parseKotlinWithTreeSitter(
         receiverMembers: desc.members.length ? desc.members : undefined,
         receiverRootIsLocal: desc.kind === "value" ? Boolean(desc.isLocal) : undefined,
         receiverRootIsType: desc.kind === "type" ? true : undefined,
-      });
+      };
+      addCall(record);
+      return record;
+    };
+
+    const lambdaRefOf = (call: ParsedCall): ParsedCallLambdaRef => ({
+      callee: call.callee,
+      callKind: call.callKind,
+      receiverKind: call.receiverKind,
+      receiver: call.receiver,
+      receiverType: call.receiverType,
+      receiverRootType: call.receiverRootType,
+      receiverMembers: call.receiverMembers,
+      receiverRootIsLocal: call.receiverRootIsLocal,
+      receiverRootIsType: call.receiverRootIsType,
+      receiverCall: call.receiverCall,
+      callerType: call.callerType,
+      argCount: call.argCount,
+      args: call.args,
+    });
+
+    const walkCallArgs = (
+      args: KtArg[],
+      record: ParsedCall | null,
+      caller: string | null,
+      callerType: string | undefined,
+      env: TypeEnv,
+    ): void => {
+      if (!args.length) return;
+      const hasLambda = args.some((a) => a.isLambda);
+      const ref = hasLambda && record ? lambdaRefOf(record) : null;
+      for (const arg of args) {
+        if (arg.isLambda) {
+          if (ref) lambdaRefStack.push(ref);
+          walk(arg.expr, caller, callerType, env);
+          if (ref) lambdaRefStack.pop();
+        } else {
+          walk(arg.expr, caller, callerType, env);
+        }
+      }
     };
 
     const walkExprOnly = (
@@ -761,39 +1055,47 @@ export function parseKotlinWithTreeSitter(
     ): void {
       switch (node.type) {
         case "call_expression": {
-          const fn = node.namedChildren[0];
-          if (fn?.type === "identifier") {
-            const callee = fn.text.trim();
-            const declared = env.lookup(callee);
-            if (declared === undefined) {
+          const { fn, args } = flattenKotlinCall(node);
+          if (!fn) {
+            for (const child of node.namedChildren) walk(child, caller, callerType, env);
+            return;
+          }
+          let record: ParsedCall | null = null;
+          const callee = fn.type === "identifier"
+            ? fn.text.trim()
+            : fn.type === "navigation_expression" && !isReferenceNavigation(fn)
+              ? (fn.namedChildren[fn.namedChildren.length - 1]?.text?.trim() ?? "")
+              : "";
+          const callArgs = kotlinCallArgs(args, env, state);
+          const argFields = {
+            argCount: args.length,
+            args: callArgs.length ? callArgs : undefined,
+          };
+          if (fn.type === "identifier") {
+            const declared = callee ? env.lookup(callee) : undefined;
+            if (callee && declared === undefined) {
               let callKind: ParsedCallKind = "call";
               const isFileFn = state.topLevelFunctionNames.has(callee);
               if (!isFileFn && (state.fileTypeNames.has(callee) || /^[A-Z]/.test(callee))) callKind = "new";
-              addCall({ caller, callerType, callee, callKind, line: lineOf(node) });
+              record = { caller, callerType, callee, callKind, line: lineOf(node), ...argFields };
+              addCall(record);
             }
-          } else if (fn?.type === "navigation_expression") {
+          } else if (fn.type === "navigation_expression") {
             if (!isReferenceNavigation(fn)) {
               const receiver = fn.namedChildren[0];
               const member = fn.namedChildren[fn.namedChildren.length - 1];
-              if (receiver && member && member !== receiver) {
-                const callee = member.text.trim();
-                const receiverDesc = describeKotlinExpr(receiver, env, state);
-                // Local function-valued variable shadows member names only on bare calls;
-                // receiver calls still go through the type system.
-                void receiverDesc;
-                emitMemberCall(callee, receiver, node, caller, callerType, env, "call");
+              if (receiver && member && member !== receiver && callee) {
+                record = emitMemberCall(callee, receiver, node, caller, callerType, env, "call", argFields);
+                walk(receiver, caller, callerType, env);
               }
             } else {
               // (Foo::bar)() style: reference alone is handled by navigation_expression.
               walkNavigationReference(fn, caller, callerType, env);
             }
+          } else if (fn.type === "call_expression") {
+            walkExprOnly(fn, caller, callerType, env);
           }
-          // Walk the function expression for nested calls (e.g. a.getB().c()).
-          if (fn) walkExprOnly(fn, caller, callerType, env);
-          for (const child of node.namedChildren) {
-            if (child === fn) continue;
-            walk(child, caller, callerType, env);
-          }
+          walkCallArgs(args, record, caller, callerType, env);
           return;
         }
         case "navigation_expression": {
@@ -1028,6 +1330,20 @@ export function parseKotlinWithTreeSitter(
           line: lineOf(node),
           receiver: receiverText,
           receiverKind: desc.kind,
+          receiverMembers: desc.members.length ? desc.members : undefined,
+        });
+        return;
+      }
+      if (desc.kind === "call") {
+        addCall({
+          caller,
+          callerType,
+          callee,
+          callKind: "reference",
+          line: lineOf(node),
+          receiver: receiverText,
+          receiverKind: "expression",
+          receiverCall: desc.call,
           receiverMembers: desc.members.length ? desc.members : undefined,
         });
         return;
