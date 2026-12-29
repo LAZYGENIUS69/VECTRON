@@ -7,6 +7,7 @@
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-vectron--app.vercel.app-00D9FF?style=flat-square)](https://vectron-app.vercel.app)
 [![GitHub](https://img.shields.io/badge/GitHub-LAZYGENIUS69%2FVECTRON-white?style=flat-square&logo=github)](https://github.com/LAZYGENIUS69/VECTRON)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](docs/CONTRIBUTING.md)
 
 [Architecture](docs/ARCHITECTURE.md) · [MCP Guide](docs/MCP.md) · [API Reference](docs/API.md) · [Contributing](docs/CONTRIBUTING.md)
 
@@ -14,7 +15,7 @@
 
 ## What Is VECTRON?
 
-VECTRON is an AI-powered dependency analysis workspace. Upload a JavaScript, TypeScript, Python, config, or documentation-heavy repository and VECTRON builds an interactive knowledge graph of files, functions, classes, imports, calls, ownership boundaries, and process flows.
+VECTRON is an AI-powered dependency analysis workspace. Upload a JavaScript, TypeScript, Python, Java, Kotlin, config, or documentation-heavy repository and VECTRON builds an interactive knowledge graph of files, functions, classes, imports, calls, ownership boundaries, and process flows.
 
 It is built for the moment before a refactor, migration, or onboarding session, when the important question is not only "what does this code do?" but "what depends on it, what breaks if it changes, and where should I look next?"
 
@@ -68,11 +69,15 @@ flowchart TD
     C --> D{File Category}
 
     D -->|JS TS JSX TSX| E[Babel AST Parser]
+    D -->|Java| E2[Tree-sitter Java Parser]
+    D -->|Kotlin KT KTS| E3[Tree-sitter Kotlin Parser]
     D -->|Python| F[Python Structure Parser]
     D -->|JSON YAML TOML| G[Config Parser]
     D -->|Markdown Docs| H[Documentation Parser]
 
     E --> I[Symbol Extraction]
+    E2 --> I
+    E3 --> I
     F --> I
     G --> I
     H --> I
@@ -353,7 +358,7 @@ For Vercel, add `FEATHERLESS_API_KEY`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `CORS
 | Frontend | React, TypeScript, Vite |
 | Graph Rendering | Sigma.js, Graphology, ForceAtlas2 |
 | Backend | Express, Node.js, TypeScript |
-| Parsing | Babel parser, custom Python/config/docs parsers |
+| Parsing | Babel parser, tree-sitter for Java and Kotlin, custom Python/config/docs parsers |
 | AI Layer | Featherless.ai, Groq, Cerebras |
 | Process Diagrams | Mermaid |
 | MCP | `@modelcontextprotocol/sdk` |
@@ -380,7 +385,7 @@ For Vercel, add `FEATHERLESS_API_KEY`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `CORS
 
 - Deeper multi-provider AI orchestration for codebase analysis.
 - Persistent graph storage for long-lived workspaces.
-- Broader parser support for Java, Go, Rust, and C#.
+- Broader parser support for Go, Rust, and C#.
 - Team sharing controls for graph links and reports.
 - More MCP tools for refactor planning and impact-aware code review.
 
@@ -393,6 +398,14 @@ For Vercel, add `FEATHERLESS_API_KEY`, `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `CORS
 3. Keep changes scoped and verify with local builds before opening a PR.
 4. Document any new endpoints, MCP tools, or UI workflows in the README.
 5. Open a pull request with screenshots if the change affects the interface.
+
+---
+
+## Contributors
+
+Thanks to everyone who helps VECTRON grow.
+
+[![Contributors](https://contrib.rocks/image?repo=LAZYGENIUS69/VECTRON)](https://github.com/LAZYGENIUS69/VECTRON/graphs/contributors)
 
 ---
 
@@ -418,7 +431,7 @@ graph TD
     H --> I[Risk Scoring]
     I --> G
 
-    D --> J[ASI-1 LLM\nasi1]
+    D --> J[LLM Router\nFeatherless, Groq, Cerebras]
     J --> K[AI Query]
     J --> L[Process Detection]
     J --> M[Intelligence Report]
