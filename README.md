@@ -409,12 +409,6 @@ Thanks to everyone who helps VECTRON grow.
 
 ---
 
-## What's Next
-
-- ASI:One Agentverse Integration — register custom VECTRON agents on the Agentverse marketplace for deeper orchestration
-
----
-
 ## Architecture
 
 ```mermaid
