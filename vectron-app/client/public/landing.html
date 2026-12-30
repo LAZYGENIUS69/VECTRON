@@ -564,10 +564,8 @@
     }
 
     .tech-row {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0;
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
       border-top: 1px solid var(--border);
       border-bottom: 1px solid var(--border);
       margin-top: 20px;
@@ -576,26 +574,23 @@
     .tech-item {
       display: inline-flex;
       align-items: center;
-      padding: 18px 18px;
+      padding: 18px 16px;
       color: var(--text-secondary);
       font-family: var(--font-mono);
-      font-size: 13px;
+      font-size: 12px;
       letter-spacing: 0.05em;
       text-transform: uppercase;
+      white-space: nowrap;
+      border-left: 1px solid var(--border);
     }
 
-    .tech-item + .tech-item {
-      position: relative;
+    .tech-item:nth-child(7n + 1) {
+      border-left: 0;
+      padding-left: 0;
     }
 
-    .tech-item + .tech-item::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 14px;
-      bottom: 14px;
-      width: 1px;
-      background: var(--border);
+    .tech-item:nth-child(n + 8) {
+      border-top: 1px solid var(--border);
     }
 
     .cta {
@@ -693,9 +688,46 @@
         font-size: 20px;
       }
 
+      .tech-item {
+        padding: 16px 8px;
+        font-size: 10px;
+        letter-spacing: 0.02em;
+      }
+
       .cta {
         padding-top: 96px;
         padding-bottom: 96px;
+      }
+    }
+
+    @media (max-width: 700px) {
+      .tech-row {
+        grid-template-columns: 1fr 1fr;
+      }
+
+      .tech-item {
+        padding: 14px 12px;
+        font-size: 11px;
+        letter-spacing: 0.05em;
+        border-left: 1px solid var(--border);
+      }
+
+      .tech-item:nth-child(7n + 1) {
+        border-left: 1px solid var(--border);
+        padding-left: 12px;
+      }
+
+      .tech-item:nth-child(2n + 1) {
+        border-left: 0;
+        padding-left: 0;
+      }
+
+      .tech-item:nth-child(n + 8) {
+        border-top: 0;
+      }
+
+      .tech-item:nth-child(n + 3) {
+        border-top: 1px solid var(--border);
       }
     }
 
@@ -720,20 +752,6 @@
 
       .feature-card {
         min-height: auto;
-      }
-
-      .tech-row {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-      }
-
-      .tech-item {
-        padding: 16px 14px;
-      }
-
-      .tech-item::before,
-      .tech-item + .tech-item::before {
-        display: none;
       }
 
       .footer-inner {
